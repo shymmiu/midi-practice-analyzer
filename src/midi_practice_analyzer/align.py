@@ -185,6 +185,7 @@ class ReferenceScore:
     time_signatures: list[TimeSignatureEvent]
     has_track_hands: bool
     baseline_bpm: float
+    measure_quarter_beats: dict[int, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,8 +284,12 @@ def _infer_track_hands(
 def _build_measure_timeline(
     mid: mido.MidiFile,
     duration_s: float,
-) -> tuple[list[tuple[int, float, float]], list[tuple[float, int, float, int, int]]]:
-    """Compute measure boundaries in seconds and active time-signature segments.
+) -> tuple[
+    list[tuple[int, float, float]],
+    list[tuple[float, int, float, int, int]],
+    dict[int, float],
+]:
+    """Compute measure boundaries in seconds, time-sig segments, and quarter-beats per bar.
 
     Returns
     -------
@@ -293,6 +298,9 @@ def _build_measure_timeline(
     segments:
         List of ``(start_s, start_measure, beat_duration_s, numerator, denominator)``
         for exact mapping of any ``onset_s`` to ``(measure, beat)``.
+    measure_quarter_beats:
+        Mapping ``measure_num -> exact quarter-note beats`` (independent of any
+        tempo changes encoded inside the reference MIDI).
     """
     tpb = mid.ticks_per_beat or 480
 
@@ -318,13 +326,15 @@ def _build_measure_timeline(
     cur_s = 0.0
     cur_measure = 1
     beats_in_measure = 0.0
+    measure_ticks = 0.0
 
     measure_bounds: list[tuple[int, float, float]] = []
+    measure_quarter_beats: dict[int, float] = {}
     measure_start_s = 0.0
     segments: list[tuple[float, int, float, int, int]] = [(0.0, 1, 0.5 * (4.0 / den), num, den)]
 
     def _advance_ticks(delta_ticks: int) -> None:
-        nonlocal cur_tick, cur_s, cur_measure, beats_in_measure, measure_start_s
+        nonlocal cur_tick, cur_s, cur_measure, beats_in_measure, measure_start_s, measure_ticks
         if delta_ticks <= 0:
             return
         beat_unit_ticks = tpb * (4.0 / den)
@@ -335,15 +345,19 @@ def _build_measure_timeline(
                 dt = mido.tick2second(to_bar_end, tpb, tempo_us)
                 cur_s += dt
                 cur_tick += int(round(to_bar_end))
+                measure_ticks += to_bar_end
                 measure_bounds.append((cur_measure, measure_start_s, cur_s))
+                measure_quarter_beats[cur_measure] = measure_ticks / tpb
                 cur_measure += 1
                 measure_start_s = cur_s
                 beats_in_measure = 0.0
+                measure_ticks = 0.0
                 remaining -= to_bar_end
             else:
                 dt = mido.tick2second(remaining, tpb, tempo_us)
                 cur_s += dt
                 cur_tick += int(round(remaining))
+                measure_ticks += remaining
                 beats_in_measure += remaining / beat_unit_ticks
                 remaining = 0.0
 
@@ -355,9 +369,11 @@ def _build_measure_timeline(
         elif msg.type == "time_signature":
             if beats_in_measure > 1e-6:
                 measure_bounds.append((cur_measure, measure_start_s, cur_s))
+                measure_quarter_beats[cur_measure] = measure_ticks / tpb
                 cur_measure += 1
                 measure_start_s = cur_s
                 beats_in_measure = 0.0
+                measure_ticks = 0.0
             num, den = msg.numerator, msg.denominator
         beat_dur_s = mido.tick2second(tpb * (4.0 / den), tpb, tempo_us)
         segments.append((cur_s, cur_measure, beat_dur_s, num, den))
@@ -370,8 +386,11 @@ def _build_measure_timeline(
         end_s = max(duration_s, cur_s)
         if end_s > measure_start_s or not measure_bounds:
             measure_bounds.append((cur_measure, measure_start_s, end_s))
+            measure_quarter_beats[cur_measure] = (
+                measure_ticks / tpb if measure_ticks > 0 else num * (4.0 / den)
+            )
 
-    return measure_bounds, segments
+    return measure_bounds, segments, measure_quarter_beats
 
 
 def _time_to_measure_beat(
@@ -428,7 +447,7 @@ def load_reference_score(path: str | Path) -> ReferenceScore:
                 break
 
     hand_map, has_track_hands = _infer_track_hands(parsed, track_names)
-    measure_bounds, segments = _build_measure_timeline(mid, parsed.duration_s)
+    measure_bounds, segments, measure_quarter_beats = _build_measure_timeline(mid, parsed.duration_s)
 
     score_notes: list[ScoreNote] = []
     for i, n in enumerate(parsed.notes):
@@ -458,6 +477,7 @@ def load_reference_score(path: str | Path) -> ReferenceScore:
         time_signatures=parsed.time_signatures,
         has_track_hands=has_track_hands,
         baseline_bpm=baseline_bpm,
+        measure_quarter_beats=measure_quarter_beats,
     )
 
 
@@ -513,6 +533,11 @@ def slice_reference_score(
         time_signatures=score.time_signatures,
         has_track_hands=score.has_track_hands,
         baseline_bpm=score.baseline_bpm,
+        measure_quarter_beats={
+            m: score.measure_quarter_beats[m]
+            for m, _, _ in rebased_bounds
+            if m in score.measure_quarter_beats
+        },
     )
 
 

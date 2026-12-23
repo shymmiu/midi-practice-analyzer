@@ -335,3 +335,45 @@ def test_cumulative_drift_does_not_punish_spotless_bar(tmp_path: Path) -> None:
     assert bar4.problem_score > bar3.problem_score + 1.5
 
 
+def test_bar_bpm_ignores_reference_mid_piece_tempo_changes(tmp_path: Path) -> None:
+    """Steady 60 BPM metronome take must report ~60 BPM on every bar even if ref changes 90->60 BPM."""
+    pitches = [60, 62, 64, 65, 67, 65, 64, 62, 60, 64, 67, 72, 71, 69, 67, 60]
+    tpb = 500
+
+    # Reference: bars 1-2 at 90 BPM, bars 3-4 at 60 BPM.
+    ref_mid = mido.MidiFile(ticks_per_beat=tpb)
+    raw: list[tuple[int, mido.BaseMessage]] = [
+        (0, mido.MetaMessage("time_signature", numerator=4, denominator=4)),
+        (0, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(90))),
+        (8 * tpb, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(60))),
+    ]
+    for i, p in enumerate(pitches):
+        raw.append((i * tpb, mido.Message("note_on", note=p, velocity=76)))
+        raw.append((i * tpb + 420, mido.Message("note_off", note=p, velocity=0)))
+    raw.sort(key=lambda item: (item[0], 0 if item[1].is_meta else (1 if item[1].type == "note_off" else 2)))
+    trk = mido.MidiTrack()
+    last = 0
+    for tick, msg in raw:
+        trk.append(msg.copy(time=tick - last))
+        last = tick
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    ref_mid.tracks.append(trk)
+    ref_path = tmp_path / "var_tempo_ref.mid"
+    ref_mid.save(str(ref_path))
+
+    # Performance: strict 60 BPM metronome across all 4 bars.
+    perf_path = _write_single_track(
+        tmp_path / "steady_60_take.mid",
+        [(p, 76, i * tpb, 420) for i, p in enumerate(pitches)],
+        bpm=60.0,
+    )
+
+    score = load_reference_score(ref_path)
+    report = analyze_midi(parse_midi(perf_path), score=score, excerpt=False)
+    assert report.score_alignment is not None
+    for b in report.score_alignment.bar_stats:
+        assert b.bar_bpm == pytest.approx(60.0, abs=2.0)
+        assert b.bpm_delta_pct is not None and abs(b.bpm_delta_pct) < 5.0
+
+
+

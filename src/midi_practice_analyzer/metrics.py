@@ -581,27 +581,11 @@ def _compute_score_summary(
     warp_r = np.array([p[0] for p in alignment.warp_path], dtype=float) if alignment.warp_path else None
     warp_p = np.array([p[1] for p in alignment.warp_path], dtype=float) if alignment.warp_path else None
 
-    baseline_bpm = float(cfg.target_bpm) if cfg.target_bpm is not None else score.baseline_bpm
-
-    # Estimate per-bar BPM ratios first; when no target BPM is given, compare
-    # against the score's baseline tempo scaled by the take's overall pace.
-    ref_pace_bpm = (
-        float(cfg.target_bpm)
-        if cfg.target_bpm is not None
-        else (score.baseline_bpm / alignment.tempo_ratio if alignment.tempo_ratio > 1e-3 else score.baseline_bpm)
-    )
-
-    bar_stats: list[BarStats] = []
+    # Compute true performed BPM per bar directly from musical quarter-beats in each
+    # measure (independent of any baked-in tempo changes inside the reference MIDI).
+    bar_bpms: dict[int, float] = {}
     for m_num, s0, s1 in alignment.measure_bounds_s:
-        items = by_bar.get(m_num, [])
-        matched = [a for a in items if a.status == "matched"]
-        wrong = [a for a in items if a.status == "wrong"]
-        missed = [a for a in items if a.status == "missed"]
-        extra = [a for a in items if a.status == "extra"]
-
         ref_dur = s1 - s0
-        bar_bpm: float | None = None
-        bpm_delta_pct: float | None = None
         if ref_dur > 0.05 and warp_r is not None and warp_p is not None and warp_r.size >= 2:
             cov_s0 = max(s0, float(warp_r[0]))
             cov_s1 = min(s1, float(warp_r[-1]))
@@ -612,9 +596,38 @@ def _compute_score_summary(
                 p1 = float(np.interp(cov_s1, warp_r, warp_p))
                 perf_dur = p1 - p0
                 if perf_dur > 0.05:
-                    bar_bpm = score.baseline_bpm * (cov_ref_dur / perf_dur)
-                    if ref_pace_bpm > 0:
-                        bpm_delta_pct = ((bar_bpm - ref_pace_bpm) / ref_pace_bpm) * 100.0
+                    qbeats = score.measure_quarter_beats.get(m_num)
+                    if qbeats is not None and qbeats > 0:
+                        cov_qbeats = qbeats * (cov_ref_dur / ref_dur)
+                        bar_bpms[m_num] = (cov_qbeats / perf_dur) * 60.0
+                    else:
+                        bar_bpms[m_num] = score.baseline_bpm * (cov_ref_dur / perf_dur)
+
+    if cfg.target_bpm is not None:
+        ref_pace_bpm = float(cfg.target_bpm)
+    elif bar_bpms:
+        ref_pace_bpm = float(np.median(list(bar_bpms.values())))
+    else:
+        ref_pace_bpm = (
+            score.baseline_bpm / alignment.tempo_ratio
+            if alignment.tempo_ratio > 1e-3
+            else score.baseline_bpm
+        )
+
+    bar_stats: list[BarStats] = []
+    for m_num, s0, s1 in alignment.measure_bounds_s:
+        items = by_bar.get(m_num, [])
+        matched = [a for a in items if a.status == "matched"]
+        wrong = [a for a in items if a.status == "wrong"]
+        missed = [a for a in items if a.status == "missed"]
+        extra = [a for a in items if a.status == "extra"]
+
+        bar_bpm = bar_bpms.get(m_num)
+        bpm_delta_pct = (
+            ((bar_bpm - ref_pace_bpm) / ref_pace_bpm) * 100.0
+            if bar_bpm is not None and ref_pace_bpm > 0
+            else None
+        )
 
         abs_offsets = [abs(a.timing_offset_ms) for a in matched if a.timing_offset_ms is not None]
         mean_abs_timing_ms = float(np.mean(abs_offsets)) if abs_offsets else None
@@ -683,7 +696,6 @@ def _compute_score_summary(
             )
         )
 
-    _ = baseline_bpm
     problem_bars = sorted(
         [b for b in bar_stats if b.problem_score > 0],
         key=lambda b: (-b.problem_score, b.measure),
