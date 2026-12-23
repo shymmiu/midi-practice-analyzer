@@ -155,6 +155,8 @@ In the browser visualizer (`tools/live_visualizer.html` + `tools/serve_visualize
 - **In-browser Analyze… modal:** analyze the take you just recorded (`.mid` or mic `.wav`) or browse for any `.mid`, `.wav`, `.mp3`, `.m4a`, `.flac`, or `.ogg` file against a `.mid` / `.musicxml` / `.mxl` reference score and open the HTML/SVG report in a new tab.
 - **Automatic reference score recommendation:** `tools/serve_visualizer.py` exposes `POST /api/recommend` (scanning `scores/`, `~/Downloads`, `~/Music`, plus any `--scores-dir` folders) so the **Analyze…** modal automatically suggests and ranks the closest matching reference scores for your take. The underlying recommender is also available as a Python library API (`midi_practice_analyzer.recommend`: `ReferenceLibrary`, `discover_reference_scores`, `recommend_references`; it is library/visualizer functionality rather than a standalone CLI subcommand).
 
+> **Acoustic silent-system piano without a MIDI OUT port?** See the optional hardware companion note in [docs/hardware-midi-tap.md](docs/hardware-midi-tap.md) for a non-destructive DIN-5 MIDI OUT tap (Yamaha b1 Silent SI) that feeds any standard DIN-5-to-USB MIDI interface.
+
 ### 5. Acoustic audio-to-MIDI prototype (`.wav` → `.mid`)
 
 ```bash
