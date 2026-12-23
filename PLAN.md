@@ -119,15 +119,15 @@ midi-practice-analyzer/
 - [x] Unit tests assert every injected defect in Phase 0 fixtures is detected accurately.
 
 ### Phase 2 — Score Alignment via DTW (Tier 2)
-- [ ] Add reference score loading (`.mid` first, keeping the interface ready for MusicXML later).
-- [ ] Implement constrained **Dynamic Time Warping (DTW)** in `align.py` over frame-level pitch-chroma (12-bin) or piano-roll onset vectors, with a configurable Sakoe-Chiba band to keep runtime and memory bounded.
-- [ ] Project each performed note onto score `(measure, beat)` and classify **matched (with timing offset ms)**, **wrong pitch**, **extra note**, and **missed note**.
-- [ ] Upgrade hand balance to use **score track/staff assignment** when the reference score separates RH/LH (fixes repertoire where hands cross C4).
-- [ ] Rank **top problem bars** using a transparent, configurable weighted score (wrong/missed notes + timing outlier + evenness drop).
-- [ ] Validate against real public classical scores and expressive human recordings (e.g. Mutopia scores + MAESTRO dataset excerpts).
+- [x] Add reference score loading (`.mid` first, keeping the interface ready for MusicXML later).
+- [x] Implement constrained **Dynamic Time Warping (DTW)** in `align.py` over frame-level pitch-chroma (12-bin) or piano-roll onset vectors, with a configurable Sakoe-Chiba band to keep runtime and memory bounded.
+- [x] Project each performed note onto score `(measure, beat)` and classify **matched (with timing offset ms)**, **wrong pitch**, **extra note**, and **missed note**.
+- [x] Upgrade hand balance to use **score track/staff assignment** when the reference score separates RH/LH (fixes repertoire where hands cross C4).
+- [x] Rank **top problem bars** using a transparent, configurable weighted score (wrong/missed notes + timing outlier + evenness drop).
+- [x] Validate against real public classical scores and expressive human recordings (validated on Bach BWV 866 Prelude + 3 live Roland UM-ONE takes; added leading-silence trim, sustained-chord tie-break, and automatic subsequence/excerpt DTW + `--bars`).
 
 ### Phase 3 — Visual Report, Longitudinal Log & Optional Live Capture
-- [ ] Implement `report.py`: generate a single self-contained **HTML/SVG report** containing:
+- [x] Implement `report.py`: generate a single self-contained **HTML/SVG report** containing:
   - Piano-roll overlay (reference vs. played notes, colour-coded early / late / wrong / missed).
   - BPM-by-bar curve with target band.
   - Per-bar problem heatmap (click/hover or readable bar table).

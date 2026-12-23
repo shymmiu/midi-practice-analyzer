@@ -1,4 +1,4 @@
-"""Score-free practice metrics for Phase 1.
+"""Practice metrics for Phase 1 (score-free) and Phase 2 (score-aligned).
 
 Measures raw quantitative indicators alongside configurable thresholds rather
 than issuing rigid pass/fail grades.
@@ -6,13 +6,40 @@ than issuing rigid pass/fail grades.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import numpy as np
 
-from .align import OnsetCluster, cluster_onsets, compute_iois, compute_local_bpm
+from .align import (
+    AlignedNote,
+    DTWConfig,
+    OnsetCluster,
+    ReferenceScore,
+    ScoreAlignment,
+    align_to_score,
+    cluster_onsets,
+    compute_iois,
+    compute_local_bpm,
+    pitch_name,
+)
 from .parser import ParsedMidi
+
+
+@dataclass(frozen=True, slots=True)
+class ProblemBarWeights:
+    """Transparent weights for ranking per-bar practice priorities."""
+
+    wrong_note: float = 3.0
+    missed_note: float = 3.0
+    extra_note: float = 1.5
+    timing_per_10pct: float = 1.0
+    timing_deadband_pct: float = 5.0
+    timing_offset_per_25ms: float = 0.75
+    timing_offset_deadband_ms: float = 20.0
+    evenness_per_5_vel_std: float = 0.5
+    evenness_deadband_vel_std: float = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +63,8 @@ class AnalysisConfig:
     ioi_evenness_threshold_cv: float = 0.08
     pedal_bleed_min_overlap_s: float = 0.10
     pedal_bleed_min_new_pcs: int = 2
+    dtw: DTWConfig = field(default_factory=DTWConfig)
+    problem_weights: ProblemBarWeights = field(default_factory=ProblemBarWeights)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +112,7 @@ class BalanceMetrics:
     rh_std_velocity: float | None
     lh_minus_rh: float | None
     lh_to_rh_ratio: float | None
+    source: str = "pitch_split"  # "pitch_split" or "score_tracks"
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +156,42 @@ class PedalMetrics:
 
 
 @dataclass(frozen=True, slots=True)
+class BarStats:
+    measure: int
+    matched_count: int
+    wrong_count: int
+    missed_count: int
+    extra_count: int
+    bar_bpm: float | None
+    bpm_delta_pct: float | None
+    mean_abs_timing_ms: float | None
+    velocity_std: float | None
+    problem_score: float
+    reasons: list[str]
+
+
+@dataclass(frozen=True, slots=True)
+class ScoreSummary:
+    reference_path: str | None
+    has_track_hands: bool
+    measure_count: int
+    matched_count: int
+    wrong_count: int
+    extra_count: int
+    missed_count: int
+    accuracy_pct: float
+    tempo_ratio: float
+    mean_abs_timing_ms: float
+    bar_stats: list[BarStats]
+    problem_bars: list[BarStats]
+    is_excerpt: bool = False
+    total_score_measures: int = 0
+    aligned_measure_range: tuple[int, int] = (0, 0)
+    measure_bounds_s: list[tuple[int, float, float]] = field(default_factory=list)
+    aligned_notes: list[AlignedNote] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
 class AnalysisReport:
     path: str | None
     duration_s: float
@@ -140,6 +206,7 @@ class AnalysisReport:
     chords: ChordMetrics
     pedal: PedalMetrics
     observations: list[str] = field(default_factory=list)
+    score_alignment: ScoreSummary | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -287,14 +354,17 @@ def _compute_evenness_metrics(
     )
 
 
-def _compute_balance_metrics(notes: list, cfg: AnalysisConfig) -> BalanceMetrics:
-    lh = [n.velocity for n in notes if n.pitch < cfg.split_pitch]
-    rh = [n.velocity for n in notes if n.pitch >= cfg.split_pitch]
-
-    lh_mean = float(np.mean(lh)) if lh else None
-    rh_mean = float(np.mean(rh)) if rh else None
-    lh_std = float(np.std(lh)) if lh else None
-    rh_std = float(np.std(rh)) if rh else None
+def _compute_balance_from_hands(
+    lh_vels: list[int],
+    rh_vels: list[int],
+    *,
+    split_pitch: int,
+    source: str,
+) -> BalanceMetrics:
+    lh_mean = float(np.mean(lh_vels)) if lh_vels else None
+    rh_mean = float(np.mean(rh_vels)) if rh_vels else None
+    lh_std = float(np.std(lh_vels)) if lh_vels else None
+    rh_std = float(np.std(rh_vels)) if rh_vels else None
 
     if lh_mean is not None and rh_mean is not None:
         diff = lh_mean - rh_mean
@@ -304,15 +374,44 @@ def _compute_balance_metrics(notes: list, cfg: AnalysisConfig) -> BalanceMetrics
         ratio = None
 
     return BalanceMetrics(
-        split_pitch=cfg.split_pitch,
-        lh_count=len(lh),
-        rh_count=len(rh),
+        split_pitch=split_pitch,
+        lh_count=len(lh_vels),
+        rh_count=len(rh_vels),
         lh_mean_velocity=lh_mean,
         rh_mean_velocity=rh_mean,
         lh_std_velocity=lh_std,
         rh_std_velocity=rh_std,
         lh_minus_rh=diff,
         lh_to_rh_ratio=ratio,
+        source=source,
+    )
+
+
+def _compute_balance_metrics(
+    notes: list,
+    cfg: AnalysisConfig,
+    alignment: ScoreAlignment | None = None,
+) -> BalanceMetrics:
+    if alignment is not None and alignment.has_track_hands:
+        lh = [
+            a.perf_velocity
+            for a in alignment.aligned_notes
+            if a.hand == "LH" and a.perf_velocity is not None
+        ]
+        rh = [
+            a.perf_velocity
+            for a in alignment.aligned_notes
+            if a.hand == "RH" and a.perf_velocity is not None
+        ]
+        if lh or rh:
+            return _compute_balance_from_hands(
+                lh, rh, split_pitch=cfg.split_pitch, source="score_tracks"
+            )
+
+    lh = [n.velocity for n in notes if n.pitch < cfg.split_pitch]
+    rh = [n.velocity for n in notes if n.pitch >= cfg.split_pitch]
+    return _compute_balance_from_hands(
+        lh, rh, split_pitch=cfg.split_pitch, source="pitch_split"
     )
 
 
@@ -433,6 +532,145 @@ def _compute_pedal_metrics(
     )
 
 
+def _compute_score_summary(
+    alignment: ScoreAlignment,
+    score: ReferenceScore,
+    cfg: AnalysisConfig,
+) -> ScoreSummary:
+    w = cfg.problem_weights
+    by_bar: dict[int, list] = defaultdict(list)
+    for note in alignment.aligned_notes:
+        by_bar[note.measure].append(note)
+
+    # Interpolate performed time at measure bounds from warp path for bar BPM.
+    warp_r = np.array([p[0] for p in alignment.warp_path], dtype=float) if alignment.warp_path else None
+    warp_p = np.array([p[1] for p in alignment.warp_path], dtype=float) if alignment.warp_path else None
+
+    baseline_bpm = float(cfg.target_bpm) if cfg.target_bpm is not None else score.baseline_bpm
+
+    # Estimate per-bar BPM ratios first; when no target BPM is given, compare
+    # against the score's baseline tempo scaled by the take's overall pace.
+    ref_pace_bpm = (
+        float(cfg.target_bpm)
+        if cfg.target_bpm is not None
+        else (score.baseline_bpm / alignment.tempo_ratio if alignment.tempo_ratio > 1e-3 else score.baseline_bpm)
+    )
+
+    bar_stats: list[BarStats] = []
+    for m_num, s0, s1 in alignment.measure_bounds_s:
+        items = by_bar.get(m_num, [])
+        matched = [a for a in items if a.status == "matched"]
+        wrong = [a for a in items if a.status == "wrong"]
+        missed = [a for a in items if a.status == "missed"]
+        extra = [a for a in items if a.status == "extra"]
+
+        ref_dur = s1 - s0
+        bar_bpm: float | None = None
+        bpm_delta_pct: float | None = None
+        if ref_dur > 0.05 and warp_r is not None and warp_p is not None and warp_r.size >= 2:
+            cov_s0 = max(s0, float(warp_r[0]))
+            cov_s1 = min(s1, float(warp_r[-1]))
+            cov_ref_dur = cov_s1 - cov_s0
+            # Only compute bar BPM when at least half of the measure was actually played.
+            if cov_ref_dur >= 0.5 * ref_dur and cov_ref_dur > 0.05:
+                p0 = float(np.interp(cov_s0, warp_r, warp_p))
+                p1 = float(np.interp(cov_s1, warp_r, warp_p))
+                perf_dur = p1 - p0
+                if perf_dur > 0.05:
+                    bar_bpm = score.baseline_bpm * (cov_ref_dur / perf_dur)
+                    if ref_pace_bpm > 0:
+                        bpm_delta_pct = ((bar_bpm - ref_pace_bpm) / ref_pace_bpm) * 100.0
+
+        abs_offsets = [abs(a.timing_offset_ms) for a in matched if a.timing_offset_ms is not None]
+        mean_abs_timing_ms = float(np.mean(abs_offsets)) if abs_offsets else None
+
+        played_vels = [a.perf_velocity for a in items if a.perf_velocity is not None]
+        vel_std = float(np.std(played_vels)) if len(played_vels) >= 2 else None
+
+        score_val = 0.0
+        reasons: list[str] = []
+
+        if wrong:
+            score_val += len(wrong) * w.wrong_note
+            examples = ", ".join(
+                f"{pitch_name(a.score_pitch)}->{pitch_name(a.perf_pitch)}"
+                for a in wrong[:3]
+                if a.score_pitch is not None and a.perf_pitch is not None
+            )
+            reasons.append(f"{len(wrong)} wrong ({examples})")
+
+        if missed:
+            score_val += len(missed) * w.missed_note
+            examples = ", ".join(
+                pitch_name(a.score_pitch)
+                for a in missed[:3]
+                if a.score_pitch is not None
+            )
+            reasons.append(f"{len(missed)} missed ({examples})")
+
+        if extra:
+            score_val += len(extra) * w.extra_note
+            reasons.append(f"{len(extra)} extra")
+
+        if bpm_delta_pct is not None and abs(bpm_delta_pct) > w.timing_deadband_pct:
+            excess_pct = abs(bpm_delta_pct) - w.timing_deadband_pct
+            score_val += (excess_pct / 10.0) * w.timing_per_10pct
+            direction = "rushed" if bpm_delta_pct > 0 else "dragged"
+            reasons.append(f"{direction} {bpm_delta_pct:+.1f}%")
+
+        if mean_abs_timing_ms is not None and mean_abs_timing_ms > w.timing_offset_deadband_ms:
+            excess_ms = mean_abs_timing_ms - w.timing_offset_deadband_ms
+            score_val += (excess_ms / 25.0) * w.timing_offset_per_25ms
+            reasons.append(f"timing offset {mean_abs_timing_ms:.0f} ms")
+
+        if vel_std is not None and vel_std > w.evenness_deadband_vel_std:
+            excess_std = vel_std - w.evenness_deadband_vel_std
+            score_val += (excess_std / 5.0) * w.evenness_per_5_vel_std
+            reasons.append(f"velocity std {vel_std:.1f}")
+
+        bar_stats.append(
+            BarStats(
+                measure=m_num,
+                matched_count=len(matched),
+                wrong_count=len(wrong),
+                missed_count=len(missed),
+                extra_count=len(extra),
+                bar_bpm=bar_bpm,
+                bpm_delta_pct=bpm_delta_pct,
+                mean_abs_timing_ms=mean_abs_timing_ms,
+                velocity_std=vel_std,
+                problem_score=round(score_val, 3),
+                reasons=reasons,
+            )
+        )
+
+    _ = baseline_bpm
+    problem_bars = sorted(
+        [b for b in bar_stats if b.problem_score > 0],
+        key=lambda b: (-b.problem_score, b.measure),
+    )
+
+    return ScoreSummary(
+        reference_path=alignment.reference_path,
+        has_track_hands=alignment.has_track_hands,
+        measure_count=alignment.measure_count,
+        matched_count=alignment.matched_count,
+        wrong_count=alignment.wrong_count,
+        extra_count=alignment.extra_count,
+        missed_count=alignment.missed_count,
+        accuracy_pct=alignment.accuracy_pct,
+        tempo_ratio=alignment.tempo_ratio,
+        mean_abs_timing_ms=alignment.mean_abs_timing_ms,
+        bar_stats=bar_stats,
+        problem_bars=problem_bars,
+        is_excerpt=alignment.is_excerpt,
+        total_score_measures=alignment.total_score_measures,
+        aligned_measure_range=alignment.aligned_measure_range,
+        measure_bounds_s=list(alignment.measure_bounds_s),
+        aligned_notes=list(alignment.aligned_notes),
+    )
+
+
 def _build_observations(
     tempo: TempoMetrics,
     evenness: EvennessMetrics,
@@ -440,8 +678,16 @@ def _build_observations(
     chords: ChordMetrics,
     pedal: PedalMetrics,
     cfg: AnalysisConfig,
+    score_summary: ScoreSummary | None = None,
 ) -> list[str]:
     obs: list[str] = []
+
+    if score_summary is not None and score_summary.problem_bars:
+        top = score_summary.problem_bars[0]
+        obs.append(
+            f"Top problem bar: m.{top.measure} (score {top.problem_score:.2f}: "
+            f"{'; '.join(top.reasons)})"
+        )
 
     for win in tempo.deviation_windows:
         sign = "+" if win.delta_pct >= 0 else ""
@@ -467,10 +713,10 @@ def _build_observations(
 
     if balance.lh_minus_rh is not None and abs(balance.lh_minus_rh) >= cfg.imbalance_threshold_diff:
         heavier = "LH" if balance.lh_minus_rh > 0 else "RH"
+        src = "score tracks" if balance.source == "score_tracks" else f"split MIDI {balance.split_pitch}"
         obs.append(
             f"Hand balance ({heavier} heavier): LH {balance.lh_mean_velocity:.1f} vs "
-            f"RH {balance.rh_mean_velocity:.1f} (diff {balance.lh_minus_rh:+.1f} vel, "
-            f"split MIDI {balance.split_pitch})"
+            f"RH {balance.rh_mean_velocity:.1f} (diff {balance.lh_minus_rh:+.1f} vel, {src})"
         )
 
     for chord in chords.sloppy_chords:
@@ -492,8 +738,11 @@ def _build_observations(
 def analyze_midi(
     parsed: ParsedMidi,
     config: AnalysisConfig | None = None,
+    *,
+    score: ReferenceScore | None = None,
+    excerpt: bool | str = "auto",
 ) -> AnalysisReport:
-    """Run the full Phase 1 score-free analysis pipeline on a ``ParsedMidi``."""
+    """Run the score-free (Phase 1) and optional score-aligned (Phase 2) pipeline."""
     cfg = config or AnalysisConfig()
     clusters = cluster_onsets(
         parsed.notes,
@@ -502,12 +751,20 @@ def analyze_midi(
         wide_roll_ms=cfg.wide_roll_ms,
     )
 
+    alignment: ScoreAlignment | None = None
+    score_summary: ScoreSummary | None = None
+    if score is not None:
+        alignment = align_to_score(parsed, score, cfg.dtw, excerpt=excerpt)
+        score_summary = _compute_score_summary(alignment, score, cfg)
+
     tempo = _compute_tempo_metrics(clusters, cfg)
     evenness = _compute_evenness_metrics(clusters, parsed.notes, cfg)
-    balance = _compute_balance_metrics(parsed.notes, cfg)
+    balance = _compute_balance_metrics(parsed.notes, cfg, alignment=alignment)
     chords = _compute_chord_metrics(clusters, cfg)
     pedal = _compute_pedal_metrics(parsed, clusters, cfg)
-    observations = _build_observations(tempo, evenness, balance, chords, pedal, cfg)
+    observations = _build_observations(
+        tempo, evenness, balance, chords, pedal, cfg, score_summary=score_summary
+    )
 
     return AnalysisReport(
         path=parsed.path,
@@ -523,4 +780,5 @@ def analyze_midi(
         chords=chords,
         pedal=pedal,
         observations=observations,
+        score_alignment=score_summary,
     )

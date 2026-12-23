@@ -7,15 +7,17 @@ import json
 import sys
 from pathlib import Path
 
+from .align import load_reference_score, slice_reference_score
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi
 from .parser import parse_midi
+from .report import write_html_report
 
 
 def _fmt_opt(value: float | None, fmt: str = ".1f") -> str:
     return "n/a" if value is None else format(value, fmt)
 
 
-def format_report(report: AnalysisReport) -> str:
+def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
     """Format an ``AnalysisReport`` as a concise terminal summary."""
     name = Path(report.path).name if report.path else "<memory>"
     lines: list[str] = [
@@ -55,10 +57,15 @@ def format_report(report: AnalysisReport) -> str:
     )
 
     b = report.balance
+    bal_label = (
+        "score tracks LH/RH"
+        if b.source == "score_tracks"
+        else f"score-free split at MIDI {b.split_pitch}"
+    )
     lines.extend(
         [
             "",
-            f"Hand Balance (score-free split at MIDI {b.split_pitch})",
+            f"Hand Balance ({bal_label})",
             f"  LH: {b.lh_count} notes, mean vel {_fmt_opt(b.lh_mean_velocity)} | "
             f"RH: {b.rh_count} notes, mean vel {_fmt_opt(b.rh_mean_velocity)}",
             f"  LH - RH: {_fmt_opt(b.lh_minus_rh, '+.1f')} vel | "
@@ -88,6 +95,36 @@ def format_report(report: AnalysisReport) -> str:
             f"({p.pedal_coverage_pct:.1f}%) | Bleed flags: {len(p.bleed_events)}",
         ]
     )
+
+    if report.score_alignment is not None:
+        sa = report.score_alignment
+        ref_name = Path(sa.reference_path).name if sa.reference_path else "<score>"
+        m0, m1 = sa.aligned_measure_range
+        scope_txt = (
+            f"excerpt m.{m0}-m.{m1} of {sa.total_score_measures}"
+            if sa.is_excerpt
+            else f"{sa.measure_count} bars (m.{m0}-m.{m1})"
+        )
+        lines.extend(
+            [
+                "",
+                f"Score Alignment (DTW vs {ref_name} — {scope_txt})",
+                f"  Accuracy: {sa.accuracy_pct:.1f}% | Matched: {sa.matched_count} | "
+                f"Wrong: {sa.wrong_count} | Missed: {sa.missed_count} | Extra: {sa.extra_count}",
+                f"  Pace ratio (perf/ref): {sa.tempo_ratio:.2f}x | "
+                f"Mean |timing offset|: {sa.mean_abs_timing_ms:.1f} ms",
+            ]
+        )
+        if sa.problem_bars:
+            lines.append("  Top Problem Bars:")
+            for bar in sa.problem_bars[: max(1, top_bars)]:
+                bpm_txt = _fmt_opt(bar.bar_bpm, ".1f")
+                lines.append(
+                    f"    m.{bar.measure:<3d} score={bar.problem_score:5.2f}  "
+                    f"bpm={bpm_txt:>5s}  {'; '.join(bar.reasons)}"
+                )
+        else:
+            lines.append("  Top Problem Bars: none flagged.")
 
     lines.append("")
     lines.append("Observations")
@@ -140,6 +177,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="Chord spread above which a chord is treated as a wide roll. Default: 100.",
     )
     analyze_cmd.add_argument(
+        "--reference",
+        default=None,
+        help="Optional reference .mid score for Phase 2 DTW alignment and problem-bar ranking.",
+    )
+    analyze_cmd.add_argument(
+        "--bars",
+        default=None,
+        help="Optional measure slice of --reference (e.g. '1-6' or '11-15').",
+    )
+    analyze_cmd.add_argument(
+        "--full-score",
+        action="store_true",
+        help="Force full-score DTW instead of auto-detecting practice excerpts.",
+    )
+    analyze_cmd.add_argument(
+        "--top-bars",
+        type=int,
+        default=5,
+        help="Number of top problem bars to show when --reference is given. Default: 5.",
+    )
+    analyze_cmd.add_argument(
+        "--html",
+        default=None,
+        help="Write a self-contained HTML/SVG visual report to this file path.",
+    )
+    analyze_cmd.add_argument(
         "--json",
         action="store_true",
         help="Output the full analysis report as JSON.",
@@ -157,6 +220,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: file not found: {midi_path}", file=sys.stderr)
             return 2
 
+        score = None
+        if args.reference is not None:
+            ref_path = Path(args.reference)
+            if not ref_path.exists():
+                print(f"error: reference score not found: {ref_path}", file=sys.stderr)
+                return 2
+            score = load_reference_score(ref_path)
+            if args.bars is not None:
+                parts = args.bars.split("-")
+                try:
+                    start_m = int(parts[0])
+                    end_m = int(parts[1]) if len(parts) == 2 else start_m
+                    score = slice_reference_score(score, start_m, end_m)
+                except (ValueError, IndexError) as exc:
+                    print(f"error: invalid --bars '{args.bars}': {exc}", file=sys.stderr)
+                    return 2
+
         cfg = AnalysisConfig(
             target_bpm=args.target_bpm,
             subdivision=args.subdivision,
@@ -165,12 +245,17 @@ def main(argv: list[str] | None = None) -> int:
             wide_roll_ms=args.wide_roll_ms,
         )
         parsed = parse_midi(midi_path)
-        report = analyze_midi(parsed, config=cfg)
+        excerpt_mode: bool | str = False if (args.full_score or args.bars) else "auto"
+        report = analyze_midi(parsed, config=cfg, score=score, excerpt=excerpt_mode)
+
+        if args.html:
+            out_path = write_html_report(args.html, parsed, report, score=score)
+            print(f"Wrote HTML report: {out_path}", file=sys.stderr if args.json else sys.stdout)
 
         if args.json:
             print(json.dumps(report.to_dict(), indent=2))
         else:
-            print(format_report(report))
+            print(format_report(report, top_bars=args.top_bars))
         return 0
 
     return 1

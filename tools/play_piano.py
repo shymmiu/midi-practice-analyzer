@@ -19,6 +19,24 @@ from pathlib import Path
 
 DEFAULT_SF2 = Path("/usr/share/soundfonts/FluidR3_GM.sf2")
 ALSA_CLIENT_ID = "midi-piano-synth"
+GEN_VOLENVRELEASE = 38  # SoundFont 2 volume envelope release time (timecents offset)
+
+# Register-split channels for realistic acoustic grand piano damping:
+#   ch 0: bass/mid  (pitch < 67, below G4)   -> crisp natural release (+350 tc)
+#   ch 1: upper-mid (67 <= pitch < 80, G4-G5)-> warm singing release (+1100 tc)
+#   ch 2: treble    (80 <= pitch < 89, G#5-E6)-> long gentle decay   (+2000 tc)
+#   ch 3: undamped  (pitch >= 89, F6-C8)     -> no dampers (note_off ignored)
+REGISTER_CHANNELS = (0, 1, 2, 3)
+
+
+def _channel_for_pitch(pitch: int) -> int:
+    if pitch < 67:
+        return 0
+    if pitch < 80:
+        return 1
+    if pitch < 89:
+        return 2
+    return 3
 
 
 def _load_fluidsynth() -> ctypes.CDLL:
@@ -26,6 +44,7 @@ def _load_fluidsynth() -> ctypes.CDLL:
     vp = ctypes.c_void_p
     cp = ctypes.c_char_p
     ci = ctypes.c_int
+    cf = ctypes.c_float
     cd = ctypes.c_double
 
     lib.new_fluid_settings.restype = vp
@@ -45,7 +64,15 @@ def _load_fluidsynth() -> ctypes.CDLL:
     lib.fluid_synth_sfload.restype = ci
     lib.fluid_synth_program_select.argtypes = [vp, ci, ci, ci, ci]
     lib.fluid_synth_program_select.restype = ci
-    lib.fluid_synth_set_gain.argtypes = [vp, ctypes.c_float]
+    lib.fluid_synth_set_gain.argtypes = [vp, cf]
+    lib.fluid_synth_set_gen.argtypes = [vp, ci, ci, cf]
+    lib.fluid_synth_set_gen.restype = ci
+    lib.fluid_synth_noteon.argtypes = [vp, ci, ci, ci]
+    lib.fluid_synth_noteon.restype = ci
+    lib.fluid_synth_noteoff.argtypes = [vp, ci, ci]
+    lib.fluid_synth_noteoff.restype = ci
+    lib.fluid_synth_cc.argtypes = [vp, ci, ci, ci]
+    lib.fluid_synth_cc.restype = ci
     lib.fluid_synth_set_reverb_group_roomsize.argtypes = [vp, ci, cd]
     lib.fluid_synth_set_reverb_group_damp.argtypes = [vp, ci, cd]
     lib.fluid_synth_set_reverb_group_width.argtypes = [vp, ci, cd]
@@ -57,8 +84,16 @@ def _load_fluidsynth() -> ctypes.CDLL:
     lib.new_fluid_audio_driver.restype = vp
     lib.delete_fluid_audio_driver.argtypes = [vp]
 
-    lib.fluid_midi_router_handle_midi_event.argtypes = [vp, vp]
-    lib.fluid_midi_router_handle_midi_event.restype = ci
+    lib.fluid_midi_event_get_type.argtypes = [vp]
+    lib.fluid_midi_event_get_type.restype = ci
+    lib.fluid_midi_event_get_key.argtypes = [vp]
+    lib.fluid_midi_event_get_key.restype = ci
+    lib.fluid_midi_event_get_velocity.argtypes = [vp]
+    lib.fluid_midi_event_get_velocity.restype = ci
+    lib.fluid_midi_event_get_control.argtypes = [vp]
+    lib.fluid_midi_event_get_control.restype = ci
+    lib.fluid_midi_event_get_value.argtypes = [vp]
+    lib.fluid_midi_event_get_value.restype = ci
     lib.fluid_synth_handle_midi_event.argtypes = [vp, vp]
     lib.fluid_synth_handle_midi_event.restype = ci
 
@@ -93,6 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--driver", default="pipewire", help="Audio driver (pipewire, pulseaudio, alsa).")
     parser.add_argument("--port", default=None, help="Source ALSA port (e.g. 28:0). Auto-detects UM-ONE.")
     parser.add_argument("--gain", type=float, default=0.9, help="Master synth gain (0.0-2.0). Default: 0.9.")
+    parser.add_argument("--reverb-level", type=float, default=0.28, help="Reverb output level (0.0-1.0). Default: 0.28.")
+    parser.add_argument("--reverb-room", type=float, default=0.48, help="Reverb room size (0.0-1.0). Default: 0.48.")
+    parser.add_argument("--reverb-send", type=int, default=28, help="Per-channel reverb send CC 91 (0-127). Default: 28.")
     parser.add_argument("--program", type=int, default=0, help="GM program (0=Acoustic Grand). Default: 0.")
     args = parser.parse_args(argv)
 
@@ -122,14 +160,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: failed to load soundfont: {args.sf2}", file=sys.stderr)
         return 1
 
-    # Acoustic Grand Piano on all 16 channels, subtle warm concert-hall reverb, chorus off.
+    # Acoustic Grand Piano across register channels with progressive natural release
+    # and lush concert-hall reverb (chorus off for natural acoustic clarity).
+    release_offsets_tc = {0: 350.0, 1: 1100.0, 2: 2000.0, 3: 2400.0}
     for ch in range(16):
         lib.fluid_synth_program_select(synth, ch, sfont_id, 0, int(args.program))
+        lib.fluid_synth_cc(synth, ch, 91, max(0, min(127, int(args.reverb_send))))
+        if ch in release_offsets_tc:
+            lib.fluid_synth_set_gen(synth, ch, GEN_VOLENVRELEASE, release_offsets_tc[ch])
+
     lib.fluid_synth_reverb_on(synth, -1, 1)
-    lib.fluid_synth_set_reverb_group_roomsize(synth, -1, 0.45)
-    lib.fluid_synth_set_reverb_group_damp(synth, -1, 0.40)
-    lib.fluid_synth_set_reverb_group_width(synth, -1, 0.75)
-    lib.fluid_synth_set_reverb_group_level(synth, -1, 0.35)
+    lib.fluid_synth_set_reverb_group_roomsize(synth, -1, float(args.reverb_room))
+    lib.fluid_synth_set_reverb_group_damp(synth, -1, 0.45)
+    lib.fluid_synth_set_reverb_group_width(synth, -1, 0.72)
+    lib.fluid_synth_set_reverb_group_level(synth, -1, float(args.reverb_level))
     lib.fluid_synth_chorus_on(synth, -1, 0)
 
     adriver = lib.new_fluid_audio_driver(settings, synth)
@@ -138,6 +182,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     def _on_midi(_data: int, event: int) -> int:
+        ev_type = lib.fluid_midi_event_get_type(event)
+        if ev_type == 0x90:  # note_on
+            pitch = lib.fluid_midi_event_get_key(event)
+            vel = lib.fluid_midi_event_get_velocity(event)
+            ch = _channel_for_pitch(pitch)
+            if vel > 0:
+                return lib.fluid_synth_noteon(synth, ch, pitch, vel)
+            # vel == 0 is note_off; top undamped register (ch 3, F6+) rings naturally.
+            if ch == 3:
+                return 0
+            return lib.fluid_synth_noteoff(synth, ch, pitch)
+        if ev_type == 0x80:  # note_off
+            pitch = lib.fluid_midi_event_get_key(event)
+            ch = _channel_for_pitch(pitch)
+            if ch == 3:
+                return 0
+            return lib.fluid_synth_noteoff(synth, ch, pitch)
+        if ev_type == 0xB0:  # control_change (sustain CC 64, soft pedal CC 67, etc.)
+            ctrl = lib.fluid_midi_event_get_control(event)
+            val = lib.fluid_midi_event_get_value(event)
+            # Forward pedal/expression CCs to all register channels; preserve our reverb send.
+            if ctrl == 91:
+                return 0
+            for ch in REGISTER_CHANNELS:
+                lib.fluid_synth_cc(synth, ch, ctrl, val)
+            return 0
         return lib.fluid_synth_handle_midi_event(synth, event)
 
     midi_cb = lib._midi_cb_type(_on_midi)
