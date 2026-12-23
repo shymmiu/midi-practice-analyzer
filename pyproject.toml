@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "midi-practice-analyzer"
+version = "0.1.0"
+description = "CLI-first MIDI piano practice analyzer for timing, evenness, hand balance, chord synchrony, and sustain pedal feedback."
+readme = "PLAN.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "mido>=1.3.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+live = [
+    "python-rtmidi>=1.5.0",
+]
+score = [
+    "music21>=9.1.0",
+]
+
+[project.scripts]
+midi-analyze = "midi_practice_analyzer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
