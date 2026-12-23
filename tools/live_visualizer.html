@@ -594,13 +594,13 @@
         </label>
         <label class="radio-pill">
           <input type="radio" name="takeSource" id="srcFile" value="file" checked>
-          <span>Choose .mid file</span>
+          <span>Choose .mid or audio file</span>
         </label>
       </div>
       <div id="takeFileRow" class="field-row">
-        <div id="takeFileChip" class="file-chip">No recording file selected</div>
+        <div id="takeFileChip" class="file-chip">No MIDI or audio file selected</div>
         <button id="pickTakeBtn" type="button">Browse…</button>
-        <input id="takeFileInput" type="file" accept=".mid,.midi" hidden>
+        <input id="takeFileInput" type="file" accept=".mid,.midi,.wav,.mp3,.m4a,.flac,.ogg" hidden>
       </div>
     </div>
 
@@ -1288,6 +1288,9 @@
       }
 
       const kpis = [];
+      if (data.transcribed_backend) {
+        kpis.push(`Audio->MIDI: ${data.transcribed_backend}`);
+      }
       if (data.score_alignment) {
         const sa = data.score_alignment;
         kpis.push(`Acc: ${sa.accuracy_pct}% (${sa.matched_count} hit, ${sa.wrong_count} wrong, ${sa.missed_count} miss)`);

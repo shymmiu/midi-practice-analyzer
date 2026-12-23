@@ -23,6 +23,7 @@ from typing import Any
 import uuid
 
 from midi_practice_analyzer.align import load_reference_score, slice_reference_score
+from midi_practice_analyzer.audio import transcribe_wav_to_midi
 from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi
 from midi_practice_analyzer.parser import parse_midi
 from midi_practice_analyzer.report import render_html_report
@@ -67,6 +68,15 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
         take_path = tmp_dir / take_name
         take_path.write_bytes(take_bytes)
 
+        audio_exts = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
+        transcribed_backend: str | None = None
+        if take_path.suffix.lower() in audio_exts:
+            midi_out = tmp_dir / f"{take_path.stem}.mid"
+            audio_backend = str(payload.get("audio_backend") or "auto")
+            take_path, _tnotes, transcribed_backend = transcribe_wav_to_midi(
+                take_path, midi_out, backend=audio_backend
+            )
+
         score = None
         if ref_bytes is not None and ref_name is not None:
             ref_path = tmp_dir / ref_name
@@ -107,6 +117,7 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
         "sloppy_chords": report.chords.sloppy_count,
         "pedal_bleeds": len(report.pedal.bleed_events),
         "logged_take_id": logged_id,
+        "transcribed_backend": transcribed_backend,
         "score_alignment": (
             {
                 "accuracy_pct": round(sa.accuracy_pct, 1),
