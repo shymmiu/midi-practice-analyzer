@@ -856,7 +856,28 @@ def align_to_score(
         )
 
     if excerpt == "auto":
-        use_excerpt = len(parsed.notes) < 0.75 * len(score.notes) and total_measures >= 2
+        # Count distinct onset clusters (~40 ms) so simultaneous overtone extras
+        # in acoustic-transcribed MIDI don't mask a partial practice excerpt.
+        def _count_onsets(onsets: list[float], tol: float = 0.04) -> int:
+            if not onsets:
+                return 0
+            cnt = 1
+            prev = onsets[0]
+            for t in onsets[1:]:
+                if t - prev > tol:
+                    cnt += 1
+                    prev = t
+            return cnt
+
+        ref_onsets = _count_onsets([n.onset_s for n in score.notes])
+        perf_onsets = _count_onsets([n.onset_s for n in parsed.notes])
+        use_excerpt = (
+            total_measures >= 2
+            and (
+                len(parsed.notes) < 0.75 * len(score.notes)
+                or (ref_onsets > 0 and perf_onsets < 0.75 * ref_onsets)
+            )
+        )
     else:
         use_excerpt = bool(excerpt)
 
