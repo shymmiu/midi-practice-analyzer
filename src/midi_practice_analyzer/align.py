@@ -727,10 +727,12 @@ def _dtw_subsequence(
         cand0[1:] = dp[:-1, j - 1] + c_col[1:]
         best = cand0
 
-        # Candidate 2: (i-2, j-1) — faster than ref (up to 2x)
+        # Candidate 2: (i-2, j-1) — faster than ref (up to 2x).
+        # Pay full cost for every traversed reference frame so DTW cannot
+        # cheaply teleport across a mismatched bar during an expressive pause.
         if n_ref >= 3:
             cand2 = np.full(n_ref, inf, dtype=np.float32)
-            cand2[2:] = dp[:-2, j - 1] + (cost[1:-1, j] * np.float32(0.55) + c_col[2:] * np.float32(0.55)) + np.float32(0.01)
+            cand2[2:] = dp[:-2, j - 1] + cost[1:-1, j] + c_col[2:] + np.float32(0.01)
             mask = cand2 < best
             best = np.where(mask, cand2, best)
             best_code = np.where(mask, np.uint8(2), best_code)
@@ -740,7 +742,9 @@ def _dtw_subsequence(
             cand4 = np.full(n_ref, inf, dtype=np.float32)
             cand4[3:] = (
                 dp[:-3, j - 1]
-                + (cost[1:-2, j] + cost[2:-1, j] + c_col[3:]) * np.float32(0.38)
+                + cost[1:-2, j]
+                + cost[2:-1, j]
+                + c_col[3:]
                 + np.float32(0.025)
             )
             mask = cand4 < best
@@ -750,7 +754,7 @@ def _dtw_subsequence(
         # Candidate 1: (i-1, j-2) — slower than ref (down to 0.5x)
         if j >= 2:
             cand1 = np.full(n_ref, inf, dtype=np.float32)
-            cand1[1:] = dp[:-1, j - 2] + (cost[1:, j - 1] + c_col[1:]) * np.float32(1.01) + np.float32(0.01)
+            cand1[1:] = dp[:-1, j - 2] + cost[1:, j - 1] + c_col[1:] + np.float32(0.01)
             mask = cand1 < best
             best = np.where(mask, cand1, best)
             best_code = np.where(mask, np.uint8(1), best_code)
@@ -760,7 +764,9 @@ def _dtw_subsequence(
             cand3 = np.full(n_ref, inf, dtype=np.float32)
             cand3[1:] = (
                 dp[:-1, j - 3]
-                + (cost[1:, j - 2] + cost[1:, j - 1] + c_col[1:]) * np.float32(1.02)
+                + cost[1:, j - 2]
+                + cost[1:, j - 1]
+                + c_col[1:]
                 + np.float32(0.025)
             )
             mask = cand3 < best

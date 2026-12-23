@@ -376,4 +376,73 @@ def test_bar_bpm_ignores_reference_mid_piece_tempo_changes(tmp_path: Path) -> No
         assert b.bpm_delta_pct is not None and abs(b.bpm_delta_pct) < 5.0
 
 
+def test_subsequence_dtw_does_not_teleport_across_bar_during_pause(tmp_path: Path) -> None:
+    """Regression test (Brahms Op. 79 No. 2 m.44-45): repeated harmony + fermata pause.
+
+    Previously, under-weighted (2,1)/(3,1) steps let subsequence DTW crawl slowly
+    through a repeated bar (m.4) and teleport over the following bar (m.5) during
+    an expressive pause before m.6.
+    """
+    tpb = 500  # 1 beat = 500 ticks = 0.5s at 120 BPM (1 bar = 2000 ticks = 2.0s)
+
+    def _bar_chords(bar_idx: int, chords: list[tuple[float, list[int], int]]) -> list[tuple[int, int, int, int]]:
+        base = bar_idx * 4 * tpb
+        out: list[tuple[int, int, int, int]] = []
+        for beat_off, pitches, dur in chords:
+            st = base + int(round(beat_off * tpb))
+            for p in pitches:
+                out.append((p, 78, st, dur))
+        return out
+
+    # 6-bar reference:
+    # m.1: C major intro (not played in excerpt so subsequence DTW is forced!)
+    # m.2: Eb major -> D7
+    # m.3: G minor repeated half-bar pattern (b.1 G1/G2/D4/G4/Bb4, b.2 D7, b.3 G2/G3/D4/G4/Bb4, b.4 D7)
+    # m.4: distinct cadence bar (G min -> D7 -> G#dim -> A7) followed by pause
+    # m.5: lyrical resolution (A4/A5 -> F#4 -> D5)
+    # m.6: quiet coda (not played)
+    ref_notes: list[tuple[int, int, int, int]] = []
+    ref_notes += _bar_chords(0, [(0.0, [48, 60, 64, 67], 400), (2.0, [43, 59, 62, 67], 400)])
+    ref_notes += _bar_chords(1, [(0.0, [39, 51, 63, 67], 400), (1.0, [38, 50, 66, 69], 400), (2.0, [39, 51, 63, 67], 400), (3.0, [38, 50, 66, 69], 400)])
+    ref_notes += _bar_chords(2, [
+        (0.0, [31, 43, 62, 67, 70], 350),
+        (1.0, [38, 50, 62, 66], 350),
+        (2.0, [43, 55, 62, 67, 70], 350),
+        (3.0, [38, 50, 62, 66], 350),
+    ])
+    ref_notes += _bar_chords(3, [
+        (0.0, [43, 55, 62, 67, 70], 350),
+        (1.0, [45, 54, 57, 62, 66], 350),
+        (2.0, [38, 50, 56, 59, 65], 350),
+        (3.0, [33, 45, 55, 61, 64], 350),
+    ])
+    ref_notes += _bar_chords(4, [(0.0, [69, 81], 700), (2.0, [50, 66, 74], 700)])
+    ref_notes += _bar_chords(5, [(0.0, [41, 53, 65, 69], 400), (2.0, [48, 60, 64, 67], 400)])
+
+    # Performance plays m.2..m.5 (skipping m.1 and m.6 so subsequence DTW runs),
+    # slightly slower (~1.25x) with an expressive +1.6s fermata pause at end of m.4 before m.5!
+    perf_notes: list[tuple[int, int, int, int]] = []
+    scale = 1.25
+    t_offset = 4 * tpb  # start at m.2
+    for pitch, vel, st, dur in ref_notes:
+        if st < 4 * tpb or st >= 20 * tpb:
+            continue
+        rel = st - t_offset
+        extra_pause = 1600 if st >= 16 * tpb else 0  # +1.6s pause before m.5
+        perf_notes.append((pitch, vel, int(round(rel * scale)) + extra_pause, dur))
+
+    ref_path = _write_single_track(tmp_path / "brahms_like_ref.mid", ref_notes)
+    perf_path = _write_single_track(tmp_path / "brahms_like_perf.mid", perf_notes)
+
+    score = load_reference_score(ref_path)
+    alignment = align_to_score(parse_midi(perf_path), score, excerpt=True)
+
+    assert alignment.aligned_measure_range == (2, 5)
+    assert alignment.wrong_count == 0
+    assert alignment.missed_count == 0
+    assert alignment.extra_count == 0
+    assert alignment.accuracy_pct == pytest.approx(100.0)
+
+
+
 
