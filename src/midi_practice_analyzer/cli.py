@@ -327,7 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     rec_cmd = sub.add_parser("record", help="Record a live USB-MIDI take (requires python-rtmidi).")
     rec_cmd.add_argument("--piece", default="practice", help="Piece identifier for filename/logging.")
     rec_cmd.add_argument("--out", default=None, help="Output .mid path (defaults to ./<piece>-<ts>.mid).")
-    rec_cmd.add_argument("--port", default=None, help="MIDI input port name substring (auto-detects UM-ONE).")
+    rec_cmd.add_argument("--port", default=None, help="MIDI input port name substring (auto-detects USB-MIDI controllers).")
     rec_cmd.add_argument("--list-ports", action="store_true", help="List available MIDI input ports and exit.")
     rec_cmd.add_argument("--max-seconds", type=float, default=None, help="Optional max recording duration.")
     rec_cmd.add_argument("--idle-stop", type=float, default=None, help="Auto-stop after N seconds of silence.")

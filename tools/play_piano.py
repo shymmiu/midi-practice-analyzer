@@ -3,7 +3,7 @@
 
 Zero extra packages required: loads ``libfluidsynth.so.3`` via ctypes, opens a
 native PipeWire/PulseAudio output stream + ALSA sequencer MIDI port, and
-connects automatically to the Roland UM-ONE (or any matching MIDI input).
+connects automatically to a connected USB-MIDI controller (or any matching MIDI input).
 """
 
 from __future__ import annotations
@@ -126,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live grand piano synth for USB-MIDI controllers.")
     parser.add_argument("--sf2", type=Path, default=DEFAULT_SF2, help="Path to .sf2 soundfont.")
     parser.add_argument("--driver", default="pipewire", help="Audio driver (pipewire, pulseaudio, alsa).")
-    parser.add_argument("--port", default=None, help="Source ALSA port (e.g. 28:0). Auto-detects UM-ONE.")
+    parser.add_argument("--port", default=None, help="Source ALSA port (e.g. 28:0). Auto-detects USB-MIDI controllers.")
     parser.add_argument("--gain", type=float, default=0.9, help="Master synth gain (0.0-2.0). Default: 0.9.")
     parser.add_argument("--reverb-level", type=float, default=0.28, help="Reverb output level (0.0-1.0). Default: 0.28.")
     parser.add_argument("--reverb-room", type=float, default=0.48, help="Reverb room size (0.0-1.0). Default: 0.48.")
@@ -216,7 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: failed to start ALSA sequencer MIDI driver", file=sys.stderr)
         return 1
 
-    # Give ALSA a moment to register the new port, then connect UM-ONE -> synth.
+    # Give ALSA a moment to register the new port, then connect USB-MIDI input -> synth.
     time.sleep(0.3)
     src_port = args.port or _find_alsa_port(r"um-one|roland|yamaha|kawai|casio|piano")
     dst_port = _find_alsa_port(re.escape(ALSA_CLIENT_ID))

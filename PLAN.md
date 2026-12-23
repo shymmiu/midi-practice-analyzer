@@ -124,7 +124,7 @@ midi-practice-analyzer/
 - [x] Project each performed note onto score `(measure, beat)` and classify **matched (with timing offset ms)**, **wrong pitch**, **extra note**, and **missed note**.
 - [x] Upgrade hand balance to use **score track/staff assignment** when the reference score separates RH/LH (fixes repertoire where hands cross C4).
 - [x] Rank **top problem bars** using a transparent, configurable weighted score (wrong/missed notes + timing outlier + evenness drop).
-- [x] Validate against real public classical scores and expressive human recordings (validated on Bach BWV 866 Prelude + 3 live Roland UM-ONE takes; added leading-silence trim, sustained-chord tie-break, and automatic subsequence/excerpt DTW + `--bars`).
+- [x] Validate against real public classical scores and expressive human recordings (validated on Bach BWV 866 Prelude + 3 live USB-MIDI takes; added leading-silence trim, sustained-chord tie-break, and automatic subsequence/excerpt DTW + `--bars`).
 
 ### Phase 3 — Visual Report, Longitudinal Log & Optional Live Capture
 - [x] Implement `report.py`: generate a single self-contained **HTML/SVG report** containing:
@@ -157,7 +157,7 @@ midi-practice-analyzer/
 
 ## 8. Confirmed Decisions
 
-1. **Primary input source:** USB-MIDI controller (Roland UM-ONE detected locally) — enables Phase 3 `--live` capture directly.
+1. **Primary input source:** USB-MIDI controller — enables Phase 3 `--live` capture directly.
 2. **First milestone order:** Ship **score-free Phase 1** first (fastest end-to-end CLI), then add DTW score alignment in Phase 2.
 3. **Report format:** Zero-dependency inline **SVG inside a single self-contained HTML file**.
 

@@ -19,7 +19,7 @@ Designed to **measure honestly without policing musicality**: expressive *rubato
   - Articulation evenness: median IOI, IQR, pause-filtered IOI CV (robust to inter-phrase pauses) alongside raw CV, plus velocity std dev.
   - Hand balance (`LH` vs. `RH` mean velocity & ratio) with configurable split pitch.
   - Chord synchrony (onset spread in ms, distinguishing tight chords, sloppy chords, and wide rolls).
-  - Sustain pedal (`CC 64`) tracking with separate `key_release_s` and `pedal_release_s` plus harmonic pedal-bleed detection.
+  - Pedal tracking for sustain (`CC 64` — separate `key_release_s` / `pedal_release_s` and harmonic pedal-bleed detection), soft / *una corda* (`CC 67`), and sostenuto (`CC 66`) across parsing, CLI/HTML reports, and live capture/visualizer.
 - **Score-aligned DTW (pass `--reference <score.mid|score.musicxml|score.mxl>`):**
   - Supports both `.mid` and zero-dependency MusicXML (`.xml`, `.musicxml`, `.mxl`) reference scores with exact engraved `(measure, beat)`, tied-note merging, and `<staff>` RH/LH attribution.
   - Constrained Sakoe-Chiba DTW over 12-bin pitch-chroma frames with automatic subsequence (excerpt) DTW and explicit `--bars START-END` slicing.
