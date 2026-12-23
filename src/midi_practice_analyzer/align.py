@@ -428,14 +428,13 @@ def _time_to_measure_beat(
 
 
 def load_reference_score(path: str | Path) -> ReferenceScore:
-    """Load a reference score from ``.mid`` (MusicXML hook reserved for Phase 4)."""
+    """Load a reference score from ``.mid`` / ``.midi`` or MusicXML (``.xml``, ``.musicxml``, ``.mxl``)."""
     score_path = Path(path)
     suffix = score_path.suffix.lower()
     if suffix in (".xml", ".mxl", ".musicxml"):
-        raise NotImplementedError(
-            "MusicXML reference loading is planned as an optional [score] extension "
-            "(music21). Please supply a .mid reference score."
-        )
+        from .musicxml import load_musicxml_score
+
+        return load_musicxml_score(score_path)
 
     mid = mido.MidiFile(str(score_path))
     parsed = parse_midi(score_path)

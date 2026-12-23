@@ -179,10 +179,10 @@ def test_track_based_hand_balance_handles_hand_crossing(tmp_path: Path) -> None:
     assert report_scored.balance.lh_minus_rh == pytest.approx(30.0, abs=0.1)
 
 
-def test_musicxml_raises_not_implemented(tmp_path: Path) -> None:
-    xml_path = tmp_path / "score.musicxml"
-    xml_path.write_text("<score-partwise/>")
-    with pytest.raises(NotImplementedError):
+def test_musicxml_empty_raises_value_error(tmp_path: Path) -> None:
+    xml_path = tmp_path / "empty.musicxml"
+    xml_path.write_text("<score-partwise/>", encoding="utf-8")
+    with pytest.raises(ValueError):
         load_reference_score(xml_path)
 
 
