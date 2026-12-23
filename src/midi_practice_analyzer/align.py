@@ -711,8 +711,10 @@ def _dtw_subsequence(
     # Backpointer code: 0=(1,1), 1=(1,2), 2=(2,1), 3=(1,3), 4=(3,1)
     ptr = np.zeros((n_ref, n_perf), dtype=np.uint8)
 
-    # Free start anywhere along the reference at j = 0.
-    dp[:, 0] = cost[:, 0]
+    # Free start anywhere along the reference at j = 0, with a tiny tie-break
+    # preferring earlier occurrences (e.g. m.1 over an identical written-out repeat at m.33).
+    early_bias = np.linspace(0.0, 0.02, n_ref, dtype=np.float32)
+    dp[:, 0] = cost[:, 0] + early_bias
 
     for j in range(1, n_perf):
         c_col = cost[:, j]
