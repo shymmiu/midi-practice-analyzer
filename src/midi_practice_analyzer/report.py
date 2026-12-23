@@ -15,7 +15,7 @@ from html import escape
 from pathlib import Path
 
 from .align import ReferenceScore, cluster_onsets, compute_local_bpm, pitch_name
-from .metrics import AnalysisReport, BarStats
+from .metrics import AnalysisReport, BarStats, summarize_bar_tempo
 from .parser import ParsedMidi
 
 _BLACK_PCS = frozenset({1, 3, 6, 8, 10})
@@ -357,7 +357,8 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
     points: list[tuple[str, float, float | None]] = []  # (label, bpm, delta_pct)
     baseline_bpm = report.tempo.baseline_bpm
 
-    if sa is not None:
+    bar_tempo = summarize_bar_tempo(report)
+    if sa is not None and bar_tempo is not None:
         bar_pts = [
             (f"m.{b.measure}", b.bar_bpm, b.bpm_delta_pct)
             for b in sa.bar_stats
@@ -365,12 +366,7 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
         ]
         if bar_pts:
             points = bar_pts
-            # Recompute baseline from median bar BPM if target not set.
-            if report.config.target_bpm is not None:
-                baseline_bpm = float(report.config.target_bpm)
-            else:
-                sorted_bpms = sorted(p[1] for p in bar_pts)
-                baseline_bpm = sorted_bpms[len(sorted_bpms) // 2]
+            baseline_bpm = bar_tempo.baseline_bpm
 
     if not points:
         clusters = cluster_onsets(
@@ -568,11 +564,21 @@ def render_html_report(
             f"{sa.accuracy_pct:.1f}%",
             f"{sa.matched_count} hit · {sa.wrong_count} wrong · {sa.missed_count} missed · {sa.extra_count} extra",
         ))
-    kpis.append((
-        "Tempo",
-        f"{report.tempo.median_bpm:.1f} BPM",
-        f"Range {report.tempo.min_bpm:.1f}–{report.tempo.max_bpm:.1f} · rush {report.tempo.max_rush_pct:+.1f}% / drag {report.tempo.max_drag_pct:+.1f}%",
-    ))
+    bar_tempo = summarize_bar_tempo(report)
+    if bar_tempo is not None:
+        kpis.append((
+            "Tempo",
+            f"{bar_tempo.median_bpm:.1f} BPM",
+            f"Bars {bar_tempo.min_bpm:.1f}–{bar_tempo.max_bpm:.1f} · "
+            f"rush {bar_tempo.max_rush_pct:+.1f}% / drag {bar_tempo.max_drag_pct:+.1f}% "
+            f"(IOI {report.tempo.median_bpm:.1f})",
+        ))
+    else:
+        kpis.append((
+            "Tempo",
+            f"{report.tempo.median_bpm:.1f} BPM",
+            f"Range {report.tempo.min_bpm:.1f}–{report.tempo.max_bpm:.1f} · rush {report.tempo.max_rush_pct:+.1f}% / drag {report.tempo.max_drag_pct:+.1f}%",
+        ))
     e = report.evenness
     ev_main = (
         f"{e.ioi_filtered_cv * 100:.1f}% IOI CV"

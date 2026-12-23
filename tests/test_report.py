@@ -104,3 +104,57 @@ def test_visualizer_server_analyze_payload(fixture_dir: Path, tmp_path: Path) ->
     assert "<!DOCTYPE html>" in html
     assert "Piano-Roll Diff Overlay" in html
 
+
+def test_score_aligned_tempo_kpi_uses_bar_bpms_over_cluster_ioi(
+    fixture_dir: Path,
+) -> None:
+    """When score-aligned bar BPMs differ markedly from cluster-IOI BPM, Tempo KPI uses bar BPMs."""
+    from dataclasses import replace
+
+    from midi_practice_analyzer.cli import format_report
+    from midi_practice_analyzer.metrics import BarStats
+
+    score = load_reference_score(fixture_dir / "05_reference.mid")
+    parsed = parse_midi(fixture_dir / "05_reference.mid")
+    base_report = analyze_midi(parsed, score=score)
+    assert base_report.score_alignment is not None
+
+    # Force a large divergence: raw cluster-IOI median is 180.0 BPM while bar BPMs are ~90 BPM.
+    diverged_bars = [
+        BarStats(
+            measure=b.measure,
+            matched_count=b.matched_count,
+            wrong_count=b.wrong_count,
+            missed_count=b.missed_count,
+            extra_count=b.extra_count,
+            bar_bpm=bpm,
+            bpm_delta_pct=((bpm - 90.0) / 90.0) * 100.0,
+            mean_abs_timing_ms=b.mean_abs_timing_ms,
+            velocity_std=b.velocity_std,
+            problem_score=b.problem_score,
+            reasons=b.reasons,
+            mean_global_drift_ms=b.mean_global_drift_ms,
+        )
+        for b, bpm in zip(base_report.score_alignment.bar_stats, [86.0, 90.0, 90.0, 99.0])
+    ]
+    report = replace(
+        base_report,
+        tempo=replace(base_report.tempo, median_bpm=180.0, min_bpm=165.0, max_bpm=210.0),
+        score_alignment=replace(base_report.score_alignment, bar_stats=diverged_bars),
+    )
+
+    html = render_html_report(parsed, report, score=score)
+    # Headline KPI value must show the median bar BPM (90.0 BPM), not cluster-IOI 180.0 BPM.
+    assert '<div class="kpi-lbl">Tempo</div><div class="kpi-val">90.0 BPM</div>' in html
+    assert "Bars 86.0–99.0" in html
+    assert "rush +10.0% / drag -4.4%" in html
+    assert "(IOI 180.0)" in html
+
+    # Terminal CLI summary must agree on score-aligned bar BPMs as well.
+    cli_text = format_report(report)
+    assert "Tempo & Drift (score-aligned bars)" in cli_text
+    assert "Median bar: 90.0 BPM" in cli_text
+    assert "Bar range: 86.0–99.0 BPM" in cli_text
+    assert "Cluster IOI median: 180.0 BPM" in cli_text
+
+

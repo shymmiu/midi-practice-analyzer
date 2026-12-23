@@ -23,9 +23,11 @@ from .metrics import (
     AnalysisConfig,
     AnalysisReport,
     BarStats,
+    BarTempoSummary,
     ProblemBarWeights,
     ScoreSummary,
     analyze_midi,
+    summarize_bar_tempo,
 )
 from .musicxml import load_musicxml_score
 from .parser import (
@@ -55,6 +57,7 @@ __all__ = [
     "AnalysisReport",
     "BarDiff",
     "BarStats",
+    "BarTempoSummary",
     "DTWConfig",
     "NoteEvent",
     "OnsetCluster",
@@ -86,6 +89,7 @@ __all__ = [
     "parse_midi",
     "recommend_references",
     "render_html_report",
+    "summarize_bar_tempo",
     "transcribe_audio_dsp",
     "transcribe_wav_to_midi",
     "write_html_report",

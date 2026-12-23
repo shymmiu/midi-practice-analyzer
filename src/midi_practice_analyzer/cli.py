@@ -11,7 +11,7 @@ import sys
 
 from .align import ReferenceScore, load_reference_score, slice_reference_score
 from .audio import transcribe_wav_to_midi
-from .metrics import AnalysisConfig, AnalysisReport, analyze_midi
+from .metrics import AnalysisConfig, AnalysisReport, analyze_midi, summarize_bar_tempo
 from .parser import parse_midi
 from .record import list_midi_inputs, record_live_take
 from .report import write_html_report
@@ -38,16 +38,30 @@ def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
         )
 
     t = report.tempo
-    lines.extend(
-        [
-            "",
-            "Tempo & Drift",
-            f"  Baseline ({t.baseline_source}): {t.baseline_bpm:.1f} BPM | "
-            f"Median: {t.median_bpm:.1f} BPM",
-            f"  Local range: {t.min_bpm:.1f}–{t.max_bpm:.1f} BPM | "
-            f"Max rush: {t.max_rush_pct:+.1f}% | Max drag: {t.max_drag_pct:+.1f}%",
-        ]
-    )
+    bar_tempo = summarize_bar_tempo(report)
+    if bar_tempo is not None:
+        lines.extend(
+            [
+                "",
+                "Tempo & Drift (score-aligned bars)",
+                f"  Baseline ({bar_tempo.baseline_source}): {bar_tempo.baseline_bpm:.1f} BPM | "
+                f"Median bar: {bar_tempo.median_bpm:.1f} BPM",
+                f"  Bar range: {bar_tempo.min_bpm:.1f}–{bar_tempo.max_bpm:.1f} BPM | "
+                f"Max rush: {bar_tempo.max_rush_pct:+.1f}% | Max drag: {bar_tempo.max_drag_pct:+.1f}%",
+                f"  Cluster IOI median: {t.median_bpm:.1f} BPM (local {t.min_bpm:.1f}–{t.max_bpm:.1f} BPM)",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "",
+                "Tempo & Drift",
+                f"  Baseline ({t.baseline_source}): {t.baseline_bpm:.1f} BPM | "
+                f"Median: {t.median_bpm:.1f} BPM",
+                f"  Local range: {t.min_bpm:.1f}–{t.max_bpm:.1f} BPM | "
+                f"Max rush: {t.max_rush_pct:+.1f}% | Max drag: {t.max_drag_pct:+.1f}%",
+            ]
+        )
 
     e = report.evenness
     pause_note = (

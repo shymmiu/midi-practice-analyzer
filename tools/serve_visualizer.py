@@ -25,7 +25,7 @@ import uuid
 
 from midi_practice_analyzer.align import load_reference_score, slice_reference_score
 from midi_practice_analyzer.audio import transcribe_wav_to_midi
-from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi
+from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi, summarize_bar_tempo
 from midi_practice_analyzer.parser import parse_midi
 from midi_practice_analyzer.recommend import ReferenceLibrary, discover_reference_scores
 from midi_practice_analyzer.report import render_html_report
@@ -119,12 +119,14 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
             logged_id = rec.id
 
     sa = report.score_alignment
+    bar_tempo = summarize_bar_tempo(report)
     summary: dict[str, Any] = {
         "take_name": take_name,
         "ref_name": ref_name,
         "duration_s": round(report.duration_s, 2),
         "note_count": report.note_count,
-        "median_bpm": round(report.tempo.median_bpm, 1),
+        "median_bpm": round(bar_tempo.median_bpm if bar_tempo is not None else report.tempo.median_bpm, 1),
+        "ioi_median_bpm": round(report.tempo.median_bpm, 1),
         "ioi_filtered_cv_pct": round(report.evenness.ioi_filtered_cv * 100.0, 1),
         "ioi_raw_cv_pct": round(report.evenness.ioi_cv * 100.0, 1),
         "ioi_pause_count": report.evenness.ioi_pause_count,

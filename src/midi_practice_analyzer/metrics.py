@@ -792,6 +792,54 @@ def _build_observations(
     return obs
 
 
+@dataclass(frozen=True, slots=True)
+class BarTempoSummary:
+    """Headline tempo stats derived from score-aligned per-bar BPMs."""
+
+    baseline_bpm: float
+    baseline_source: str  # "target" or "median bar"
+    median_bpm: float
+    min_bpm: float
+    max_bpm: float
+    max_rush_pct: float
+    max_drag_pct: float
+    bar_count: int
+
+
+def summarize_bar_tempo(report: AnalysisReport) -> BarTempoSummary | None:
+    """Return bar-aligned headline tempo stats when ``score_alignment`` has bar BPMs."""
+    sa = report.score_alignment
+    if sa is None:
+        return None
+    bpms = [b.bar_bpm for b in sa.bar_stats if b.bar_bpm is not None]
+    if not bpms:
+        return None
+
+    median_bpm = float(np.median(bpms))
+    if report.config.target_bpm is not None:
+        baseline_bpm = float(report.config.target_bpm)
+        baseline_source = "target"
+    else:
+        baseline_bpm = median_bpm
+        baseline_source = "median bar"
+
+    deltas = (
+        [((bpm - baseline_bpm) / baseline_bpm) * 100.0 for bpm in bpms]
+        if baseline_bpm > 0
+        else [0.0]
+    )
+    return BarTempoSummary(
+        baseline_bpm=baseline_bpm,
+        baseline_source=baseline_source,
+        median_bpm=median_bpm,
+        min_bpm=min(bpms),
+        max_bpm=max(bpms),
+        max_rush_pct=max(0.0, max(deltas)),
+        max_drag_pct=min(0.0, min(deltas)),
+        bar_count=len(bpms),
+    )
+
+
 def analyze_midi(
     parsed: ParsedMidi,
     config: AnalysisConfig | None = None,
