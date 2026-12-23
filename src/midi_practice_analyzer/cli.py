@@ -111,14 +111,20 @@ def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
     )
 
     p = report.pedal
-    lines.extend(
-        [
-            "",
-            "Sustain Pedal (CC 64)",
-            f"  Events: {p.pedal_event_count} | Held: {p.total_pedal_s:.2f}s "
-            f"({p.pedal_coverage_pct:.1f}%) | Bleed flags: {len(p.bleed_events)}",
-        ]
-    )
+    pedal_lines = [
+        "",
+        "Pedals (CC 64 / CC 67)",
+        f"  Sustain (CC 64): {p.pedal_event_count} events | Held: {p.total_pedal_s:.2f}s "
+        f"({p.pedal_coverage_pct:.1f}%) | Bleed flags: {len(p.bleed_events)}",
+    ]
+    if p.soft_pedal_event_count > 0:
+        pedal_lines.append(
+            f"  Soft / Una Corda (CC 67): {p.soft_pedal_event_count} events | "
+            f"Held: {p.total_soft_pedal_s:.2f}s ({p.soft_pedal_coverage_pct:.1f}%)"
+        )
+    if p.sostenuto_event_count > 0:
+        pedal_lines.append(f"  Sostenuto (CC 66): {p.sostenuto_event_count} events")
+    lines.extend(pedal_lines)
 
     if report.score_alignment is not None:
         sa = report.score_alignment

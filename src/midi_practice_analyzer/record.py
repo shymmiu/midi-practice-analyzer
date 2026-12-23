@@ -44,7 +44,7 @@ def write_recorded_events(
 
     ordered = sorted(events, key=lambda e: e.time_s)
     open_notes: dict[tuple[int, int], int] = {}
-    open_pedals: set[int] = set()
+    open_pedals: set[tuple[int, int]] = set()  # (channel, cc)
 
     last_tick = 0
     for ev in ordered:
@@ -64,18 +64,19 @@ def write_recorded_events(
                 open_notes[key] -= 1
             else:
                 open_notes.pop(key, None)
-        elif msg.type == "control_change" and msg.control == 64:
+        elif msg.type == "control_change" and msg.control in (64, 66, 67):
+            pkey = (msg.channel, msg.control)
             if msg.value >= 64:
-                open_pedals.add(msg.channel)
+                open_pedals.add(pkey)
             else:
-                open_pedals.discard(msg.channel)
+                open_pedals.discard(pkey)
 
     # Cleanly release any still-held notes/pedals at end of take.
     for (ch, pitch), count in sorted(open_notes.items()):
         for _ in range(count):
             track.append(mido.Message("note_off", note=pitch, velocity=0, channel=ch, time=0))
-    for ch in sorted(open_pedals):
-        track.append(mido.Message("control_change", control=64, value=0, channel=ch, time=0))
+    for ch, cc in sorted(open_pedals):
+        track.append(mido.Message("control_change", control=cc, value=0, channel=ch, time=0))
 
     track.append(mido.MetaMessage("end_of_track", time=0))
     mid.tracks.append(track)

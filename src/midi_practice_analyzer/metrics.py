@@ -159,6 +159,10 @@ class PedalMetrics:
     total_pedal_s: float
     pedal_coverage_pct: float
     bleed_events: list[PedalBleedEvent]
+    soft_pedal_event_count: int = 0
+    total_soft_pedal_s: float = 0.0
+    soft_pedal_coverage_pct: float = 0.0
+    sostenuto_event_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -559,11 +563,20 @@ def _compute_pedal_metrics(
                 anchor_pcs = cand_pcs
                 anchor_bass_pc = cand_bass_pc
 
+    total_soft_s = sum(p.duration_s for p in parsed.soft_pedals)
+    soft_coverage_pct = (
+        (total_soft_s / parsed.duration_s) * 100.0 if parsed.duration_s > 0 else 0.0
+    )
+
     return PedalMetrics(
         pedal_event_count=len(parsed.pedals),
         total_pedal_s=total_pedal_s,
         pedal_coverage_pct=coverage_pct,
         bleed_events=bleed_events,
+        soft_pedal_event_count=len(parsed.soft_pedals),
+        total_soft_pedal_s=total_soft_s,
+        soft_pedal_coverage_pct=soft_coverage_pct,
+        sostenuto_event_count=len(parsed.sostenuto_pedals),
     )
 
 

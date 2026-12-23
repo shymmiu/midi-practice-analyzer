@@ -180,6 +180,11 @@
     border-color: var(--pedal);
     color: #ddd6fe;
   }
+  .pill.soft-on {
+    background: rgba(45, 212, 191, 0.18);
+    border-color: #2dd4bf;
+    color: #99f6e4;
+  }
 
   .balance-wrap {
     display: flex;
@@ -589,6 +594,10 @@
       <span class="metric-label">Sustain</span>
       <span id="pedalPill" class="pill">CC 64: OFF</span>
     </div>
+    <div class="metric">
+      <span class="metric-label">Soft</span>
+      <span id="softPedalPill" class="pill">CC 67: OFF</span>
+    </div>
     <div class="spacer"></div>
     <div class="metric">
       <span id="recInfo" class="metric-label" style="font-family: ui-monospace, monospace;"></span>
@@ -742,6 +751,7 @@
   const balLhBar = document.getElementById('balLhBar');
   const balRhBar = document.getElementById('balRhBar');
   const pedalPill = document.getElementById('pedalPill');
+  const softPedalPill = document.getElementById('softPedalPill');
   const recInfo = document.getElementById('recInfo');
   const banner = document.getElementById('banner');
   const rollCanvas = document.getElementById('rollCanvas');
@@ -783,6 +793,8 @@
 
   let pedalDown = false;
   let pedalValue = 0;
+  let softPedalDown = false;
+  let sostenutoDown = false;
 
   // Live keys: pitch -> { velocity, onsetMs, channel, keyDown, sustained }
   const liveKeys = new Map();
@@ -1062,6 +1074,23 @@
     }
   }
 
+  function handleSoftPedal(value, channel, tMs) {
+    const nowDown = value >= 64;
+    softPedalDown = nowDown;
+    softPedalPill.textContent = `CC 67: ${nowDown ? `ON (${value})` : 'OFF'}`;
+    softPedalPill.classList.toggle('soft-on', nowDown);
+    if (recording) {
+      recordedEvents.push({ tMs: tMs - recordStartMs, bytes: [0xb0 | (channel & 0x0f), 67, value] });
+    }
+  }
+
+  function handleSostenuto(value, channel, tMs) {
+    sostenutoDown = value >= 64;
+    if (recording) {
+      recordedEvents.push({ tMs: tMs - recordStartMs, bytes: [0xb0 | (channel & 0x0f), 66, value] });
+    }
+  }
+
   function onMidiMessage(event) {
     const data = event.data;
     if (!data || data.length < 2) return;
@@ -1082,6 +1111,10 @@
       handleNoteOff(data[1], channel, tMs);
     } else if (type === 0xb0 && data[1] === 64) {
       handlePedal(data[2] ?? 0, channel, tMs);
+    } else if (type === 0xb0 && data[1] === 67) {
+      handleSoftPedal(data[2] ?? 0, channel, tMs);
+    } else if (type === 0xb0 && data[1] === 66) {
+      handleSostenuto(data[2] ?? 0, channel, tMs);
     }
   }
 
@@ -1636,6 +1669,8 @@
           if (s.keyDown) recordedEvents.push({ tMs, bytes: [0x80 | (s.channel & 0x0f), p, 0] });
         }
         if (pedalDown) recordedEvents.push({ tMs, bytes: [0xb0, 64, 0] });
+        if (sostenutoDown) recordedEvents.push({ tMs, bytes: [0xb0, 66, 0] });
+        if (softPedalDown) recordedEvents.push({ tMs, bytes: [0xb0, 67, 0] });
       }
       recBtn.textContent = '● Record';
       recBtn.classList.remove('recording');

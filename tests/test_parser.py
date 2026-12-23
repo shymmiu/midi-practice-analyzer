@@ -137,3 +137,37 @@ def test_dangling_note_and_pedal_flushed_cleanly() -> None:
     n_dangling = [n for n in parsed.notes if n.pitch == 60][0]
     assert n_dangling.key_release_s == pytest.approx(1.0)
     assert parsed.pedals[0].release_s == pytest.approx(1.0)
+
+
+def test_soft_and_sostenuto_pedals_parsed_and_measured() -> None:
+    from midi_practice_analyzer.cli import format_report
+    from midi_practice_analyzer.metrics import analyze_midi
+
+    mid = _build_midi(
+        [
+            [
+                mido.MetaMessage("set_tempo", tempo=500_000, time=0),
+                mido.Message("control_change", control=67, value=127, time=0),
+                mido.Message("control_change", control=66, value=127, time=0),
+                mido.Message("note_on", note=60, velocity=65, time=0),
+                mido.Message("note_off", note=60, velocity=0, time=500),
+                mido.Message("control_change", control=67, value=0, time=0),
+                mido.Message("control_change", control=66, value=0, time=500),
+            ]
+        ]
+    )
+    parsed = parse_midi_file(mid)
+    assert len(parsed.pedals) == 0
+    assert len(parsed.soft_pedals) == 1
+    assert parsed.soft_pedals[0].duration_s == pytest.approx(0.5)
+    assert len(parsed.sostenuto_pedals) == 1
+    assert parsed.sostenuto_pedals[0].duration_s == pytest.approx(1.0)
+
+    report = analyze_midi(parsed)
+    assert report.pedal.soft_pedal_event_count == 1
+    assert report.pedal.soft_pedal_coverage_pct == pytest.approx(50.0, abs=0.5)
+    assert report.pedal.sostenuto_event_count == 1
+    txt = format_report(report)
+    assert "Soft / Una Corda (CC 67)" in txt
+    assert "Sostenuto (CC 66)" in txt
+

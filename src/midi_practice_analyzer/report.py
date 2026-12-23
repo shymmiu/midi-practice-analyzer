@@ -603,10 +603,15 @@ def render_html_report(
         bal_main,
         f"LH {_fmt_opt(b.lh_mean_velocity)} ({b.lh_count}) vs RH {_fmt_opt(b.rh_mean_velocity)} ({b.rh_count})",
     ))
+    soft_txt = (
+        f" · soft {report.pedal.soft_pedal_coverage_pct:.0f}%"
+        if report.pedal.soft_pedal_event_count > 0
+        else ""
+    )
     kpis.append((
         "Chords & Pedal",
         f"{report.chords.sloppy_count} sloppy · {len(report.pedal.bleed_events)} bleed",
-        f"{report.chords.chord_count} chords · pedal {report.pedal.pedal_coverage_pct:.0f}%",
+        f"{report.chords.chord_count} chords · sustain {report.pedal.pedal_coverage_pct:.0f}%{soft_txt}",
     ))
 
     kpi_html = "".join(
