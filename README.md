@@ -140,10 +140,10 @@ midi-analyze record --list-ports
 midi-analyze record --piece bwv-866 --reference score.mid --subdivision 8 --log --html report.html
 ```
 
-Or use the standalone zero-dependency browser visualizer (Chrome / Firefox with Web MIDI):
+Or use the standalone browser visualizer (Chrome / Firefox with Web MIDI) with its built-in **Analyze…** button to compare recordings against any reference `.mid` directly in the browser:
 
 ```bash
-python3 -m http.server 8765 --bind 127.0.0.1 -d tools
+python tools/serve_visualizer.py
 # Open http://127.0.0.1:8765/live_visualizer.html
 ```
 

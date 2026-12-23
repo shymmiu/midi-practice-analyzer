@@ -336,6 +336,151 @@
     z-index: 3;
     pointer-events: none;
   }
+
+  /* Analyze modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 14, 0.72);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+
+  .modal {
+    width: 100%;
+    max-width: 540px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    user-select: text;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .modal-head h2 {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .modal-close {
+    padding: 3px 8px;
+    font-size: 13px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .field label {
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .field-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .field input[type="text"],
+  .field input[type="number"] {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font-size: 12px;
+    font-family: inherit;
+    min-width: 0;
+    flex: 1;
+  }
+  .file-chip {
+    flex: 1;
+    min-width: 0;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .file-chip.loaded { color: var(--text); border-color: #375072; }
+  .radio-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    color: var(--text);
+    cursor: pointer;
+    text-transform: none !important;
+    letter-spacing: 0 !important;
+  }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .btn-primary {
+    background: #1d4ed8;
+    border-color: #3b82f6;
+    color: #eff6ff;
+    font-weight: 600;
+    padding: 7px 14px;
+  }
+  .btn-primary:hover:not(:disabled) {
+    background: #2563eb;
+    border-color: #60a5fa;
+  }
+  .analyze-result {
+    background: #0d141f;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    display: none;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .analyze-result.visible { display: flex; }
+  .analyze-result.error { border-color: var(--bad); color: #fca5a5; }
+  .res-kpis {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .res-bars {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    color: var(--muted);
+    white-space: pre-wrap;
+  }
+  .res-link {
+    color: var(--lh);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .res-link:hover { text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -378,6 +523,7 @@
     <button id="soundBtn" title="Optional Web Audio sine synth preview (off by default)">Sound: Off</button>
     <button id="recBtn" class="rec-btn" title="Record live MIDI events to export as .mid">● Record</button>
     <button id="exportBtn" disabled title="Download recorded take as a Standard MIDI File">Export .mid</button>
+    <button id="analyzeBtn" class="btn-primary" title="Analyze a recording against a reference .mid score">Analyze…</button>
     <button id="clearBtn" title="Clear piano roll history">Clear</button>
   </header>
 
@@ -431,6 +577,79 @@
   </div>
 </div>
 
+<!-- Analyze Recording Modal -->
+<div id="analyzeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="analyzeTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <h2 id="analyzeTitle">Analyze Recording</h2>
+      <button id="closeModalBtn" class="modal-close" title="Close">✕</button>
+    </div>
+
+    <div class="field">
+      <label>Recording to Analyze</label>
+      <div class="field-row">
+        <label class="radio-pill">
+          <input type="radio" name="takeSource" id="srcRecorded" value="recorded">
+          <span>Current recorded take</span>
+        </label>
+        <label class="radio-pill">
+          <input type="radio" name="takeSource" id="srcFile" value="file" checked>
+          <span>Choose .mid file</span>
+        </label>
+      </div>
+      <div id="takeFileRow" class="field-row">
+        <div id="takeFileChip" class="file-chip">No recording file selected</div>
+        <button id="pickTakeBtn" type="button">Browse…</button>
+        <input id="takeFileInput" type="file" accept=".mid,.midi" hidden>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>Reference Score (.mid to compare against — optional)</label>
+      <div class="field-row">
+        <div id="refFileChip" class="file-chip">None (score-free analysis)</div>
+        <button id="pickRefBtn" type="button">Choose Reference…</button>
+        <button id="clearRefBtn" type="button" title="Clear reference score">✕</button>
+        <input id="refFileInput" type="file" accept=".mid,.midi" hidden>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="field">
+        <label for="subdivInput">Subdivision</label>
+        <select id="subdivInput">
+          <option value="1">1 (quarter)</option>
+          <option value="2">2 (eighth)</option>
+          <option value="4">4 (16th)</option>
+          <option value="8" selected>8 (32nd)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="targetBpmInput">Target BPM (opt)</label>
+        <input id="targetBpmInput" type="number" min="20" max="240" step="1" placeholder="auto">
+      </div>
+      <div class="field">
+        <label for="barsInput">Bars Slice (opt)</label>
+        <input id="barsInput" type="text" placeholder="e.g. 1-6">
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="logPieceInput">Log to SQLite History (optional piece ID)</label>
+      <div class="field-row">
+        <input id="logPieceInput" type="text" placeholder="e.g. bwv-866 (leave blank to skip logging)">
+      </div>
+    </div>
+
+    <div id="analyzeResult" class="analyze-result"></div>
+
+    <div class="field-row" style="justify-content: flex-end;">
+      <button id="cancelModalBtn" type="button">Close</button>
+      <button id="runAnalyzeBtn" type="button" class="btn-primary">Analyze &amp; Open Report</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   'use strict';
@@ -459,7 +678,27 @@
   const soundBtn = document.getElementById('soundBtn');
   const recBtn = document.getElementById('recBtn');
   const exportBtn = document.getElementById('exportBtn');
+  const analyzeBtn = document.getElementById('analyzeBtn');
   const clearBtn = document.getElementById('clearBtn');
+  const analyzeModal = document.getElementById('analyzeModal');
+  const closeModalBtn = document.getElementById('closeModalBtn');
+  const cancelModalBtn = document.getElementById('cancelModalBtn');
+  const srcRecorded = document.getElementById('srcRecorded');
+  const srcFile = document.getElementById('srcFile');
+  const takeFileRow = document.getElementById('takeFileRow');
+  const takeFileChip = document.getElementById('takeFileChip');
+  const pickTakeBtn = document.getElementById('pickTakeBtn');
+  const takeFileInput = document.getElementById('takeFileInput');
+  const refFileChip = document.getElementById('refFileChip');
+  const pickRefBtn = document.getElementById('pickRefBtn');
+  const clearRefBtn = document.getElementById('clearRefBtn');
+  const refFileInput = document.getElementById('refFileInput');
+  const subdivInput = document.getElementById('subdivInput');
+  const targetBpmInput = document.getElementById('targetBpmInput');
+  const barsInput = document.getElementById('barsInput');
+  const logPieceInput = document.getElementById('logPieceInput');
+  const runAnalyzeBtn = document.getElementById('runAnalyzeBtn');
+  const analyzeResult = document.getElementById('analyzeResult');
   const lastNoteVal = document.getElementById('lastNoteVal');
   const lastVelVal = document.getElementById('lastVelVal');
   const chordSpreadVal = document.getElementById('chordSpreadVal');
@@ -875,8 +1114,8 @@
     return bytes;
   }
 
-  function exportMidi() {
-    if (recordedEvents.length === 0) return;
+  function buildMidiBytes() {
+    if (recordedEvents.length === 0) return null;
     const tpb = 500;
     const trackBytes = [];
     // Meta: 4/4 time sig
@@ -908,6 +1147,12 @@
     const data = new Uint8Array(header.length + len);
     data.set(header, 0);
     data.set(trackBytes, header.length);
+    return data;
+  }
+
+  function exportMidi() {
+    const data = buildMidiBytes();
+    if (!data) return;
 
     const blob = new Blob([data], { type: 'audio/midi' });
     const url = URL.createObjectURL(blob);
@@ -918,6 +1163,165 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+
+  // Analyze modal state & helpers
+  let selectedTakeFile = null; // { name, bytes: Uint8Array }
+  let selectedRefFile = null;  // { name, bytes: Uint8Array }
+
+  function bytesToBase64(bytes) {
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function syncTakeSourceUI() {
+    const hasRecorded = recordedEvents.length > 0;
+    srcRecorded.disabled = !hasRecorded;
+    if (!hasRecorded && srcRecorded.checked) {
+      srcFile.checked = true;
+    }
+    takeFileRow.style.display = srcFile.checked ? 'flex' : 'none';
+  }
+
+  function openAnalyzeModal() {
+    if (recordedEvents.length > 0) {
+      srcRecorded.checked = true;
+    } else {
+      srcFile.checked = true;
+    }
+    syncTakeSourceUI();
+    analyzeModal.classList.add('open');
+  }
+
+  function closeAnalyzeModal() {
+    analyzeModal.classList.remove('open');
+  }
+
+  analyzeBtn.addEventListener('click', openAnalyzeModal);
+  closeModalBtn.addEventListener('click', closeAnalyzeModal);
+  cancelModalBtn.addEventListener('click', closeAnalyzeModal);
+  analyzeModal.addEventListener('click', (e) => {
+    if (e.target === analyzeModal) closeAnalyzeModal();
+  });
+  srcRecorded.addEventListener('change', syncTakeSourceUI);
+  srcFile.addEventListener('change', syncTakeSourceUI);
+
+  pickTakeBtn.addEventListener('click', () => takeFileInput.click());
+  takeFileInput.addEventListener('change', async () => {
+    const f = takeFileInput.files && takeFileInput.files[0];
+    if (!f) return;
+    selectedTakeFile = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+    takeFileChip.textContent = `${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
+    takeFileChip.classList.add('loaded');
+    srcFile.checked = true;
+    syncTakeSourceUI();
+  });
+
+  pickRefBtn.addEventListener('click', () => refFileInput.click());
+  refFileInput.addEventListener('change', async () => {
+    const f = refFileInput.files && refFileInput.files[0];
+    if (!f) return;
+    selectedRefFile = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+    refFileChip.textContent = `${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
+    refFileChip.classList.add('loaded');
+  });
+  clearRefBtn.addEventListener('click', () => {
+    selectedRefFile = null;
+    refFileInput.value = '';
+    refFileChip.textContent = 'None (score-free analysis)';
+    refFileChip.classList.remove('loaded');
+  });
+
+  runAnalyzeBtn.addEventListener('click', async () => {
+    analyzeResult.className = 'analyze-result';
+    analyzeResult.innerHTML = '';
+
+    let takeName = '';
+    let takeBytes = null;
+    if (srcRecorded.checked) {
+      takeBytes = buildMidiBytes();
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      takeName = `live-take-${ts}.mid`;
+    } else if (selectedTakeFile) {
+      takeBytes = selectedTakeFile.bytes;
+      takeName = selectedTakeFile.name;
+    }
+
+    if (!takeBytes) {
+      analyzeResult.className = 'analyze-result visible error';
+      analyzeResult.textContent = 'Record a take or choose a .mid recording file first.';
+      return;
+    }
+
+    runAnalyzeBtn.disabled = true;
+    runAnalyzeBtn.textContent = 'Analyzing…';
+
+    try {
+      const body = {
+        take_name: takeName,
+        take_b64: bytesToBase64(takeBytes),
+        subdivision: Number(subdivInput.value) || 1,
+        target_bpm: targetBpmInput.value ? Number(targetBpmInput.value) : null,
+        bars: barsInput.value.trim(),
+        log_piece: logPieceInput.value.trim(),
+      };
+      if (selectedRefFile) {
+        body.ref_name = selectedRefFile.name;
+        body.ref_b64 = bytesToBase64(selectedRefFile.bytes);
+      }
+
+      const resp = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+
+      const kpis = [];
+      if (data.score_alignment) {
+        const sa = data.score_alignment;
+        kpis.push(`Acc: ${sa.accuracy_pct}% (${sa.matched_count} hit, ${sa.wrong_count} wrong, ${sa.missed_count} miss)`);
+      }
+      kpis.push(`BPM: ${data.median_bpm}`);
+      kpis.push(`IOI CV: ${data.ioi_filtered_cv_pct}%`);
+      if (data.logged_take_id) {
+        kpis.push(`Logged #${data.logged_take_id}`);
+      }
+
+      let barsText = '';
+      if (data.score_alignment && data.score_alignment.top_problem_bars.length) {
+        barsText = 'Top Problem Bars:\n' + data.score_alignment.top_problem_bars
+          .map((b) => `  m.${b.measure} (score ${b.score.toFixed(1)}, ${b.bar_bpm ?? 'n/a'} BPM): ${b.reasons.join('; ')}`)
+          .join('\n');
+      }
+
+      const escapeHtml = (s) => String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+
+      analyzeResult.className = 'analyze-result visible';
+      analyzeResult.innerHTML =
+        `<div class="res-kpis">${kpis.map((k) => `<span>${escapeHtml(k)}</span>`).join('')}</div>` +
+        (barsText ? `<div class="res-bars">${escapeHtml(barsText)}</div>` : '') +
+        `<div><a class="res-link" href="${escapeHtml(data.report_url)}" target="_blank" rel="noopener">Open Full Visual Report ↗</a></div>`;
+
+      // Automatically open the visual report in a new tab.
+      window.open(data.report_url, '_blank', 'noopener');
+    } catch (err) {
+      analyzeResult.className = 'analyze-result visible error';
+      analyzeResult.textContent = `Analysis failed: ${err.message}. Make sure you launched tools/serve_visualizer.py.`;
+    } finally {
+      runAnalyzeBtn.disabled = false;
+      runAnalyzeBtn.textContent = 'Analyze & Open Report';
+    }
+  });
 
   // Controls
   inputSelect.addEventListener('change', () => connectInput(inputSelect.value));
@@ -978,7 +1382,16 @@
   };
   const heldKb = new Set();
   window.addEventListener('keydown', (e) => {
-    if (e.repeat || e.target.tagName === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'Escape' && analyzeModal.classList.contains('open')) {
+      closeAnalyzeModal();
+      return;
+    }
+    if (
+      e.repeat ||
+      analyzeModal.classList.contains('open') ||
+      ['SELECT', 'INPUT', 'TEXTAREA'].includes(e.target.tagName) ||
+      e.metaKey || e.ctrlKey || e.altKey
+    ) return;
     if (e.code === 'Space') {
       e.preventDefault();
       handlePedal(127, 0, performance.now());

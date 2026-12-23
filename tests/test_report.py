@@ -72,3 +72,35 @@ def test_cli_html_flag_writes_report(fixture_dir: Path, tmp_path: Path) -> None:
     content = out_html.read_text(encoding="utf-8")
     assert "<!DOCTYPE html>" in content
     assert "05_reference.mid" in content
+
+
+def test_visualizer_server_analyze_payload(fixture_dir: Path, tmp_path: Path) -> None:
+    import base64
+
+    script_path = Path(__file__).resolve().parent.parent / "tools" / "serve_visualizer.py"
+    spec = importlib.util.spec_from_file_location("serve_visualizer", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    take_b64 = base64.b64encode((fixture_dir / "05_wrong_and_dropped_note.mid").read_bytes()).decode("ascii")
+    ref_b64 = base64.b64encode((fixture_dir / "05_reference.mid").read_bytes()).decode("ascii")
+
+    summary, html = mod.analyze_payload(
+        {
+            "take_name": "05_wrong_and_dropped_note.mid",
+            "take_b64": take_b64,
+            "ref_name": "05_reference.mid",
+            "ref_b64": ref_b64,
+            "subdivision": 1,
+            "log_piece": "test-piece",
+        },
+        db_path=tmp_path / "viz.db",
+    )
+    assert summary["logged_take_id"] == 1
+    assert summary["score_alignment"]["matched_count"] == 14
+    assert summary["score_alignment"]["wrong_count"] == 1
+    assert summary["score_alignment"]["missed_count"] == 1
+    assert "<!DOCTYPE html>" in html
+    assert "Piano-Roll Diff Overlay" in html
+

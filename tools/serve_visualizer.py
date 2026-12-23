@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Local HTTP server for tools/live_visualizer.html with built-in /api/analyze endpoint.
+
+Run from the repo root with the project's virtual environment:
+    .venv/bin/python tools/serve_visualizer.py
+
+Serves static files from tools/ on http://127.0.0.1:8765 and exposes:
+    POST /api/analyze        Analyze a recorded/uploaded .mid (+ optional reference .mid)
+    GET  /reports/<id>.html  Serve generated HTML/SVG practice reports from memory
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from http import HTTPStatus
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+from typing import Any
+import uuid
+
+from midi_practice_analyzer.align import load_reference_score, slice_reference_score
+from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi
+from midi_practice_analyzer.parser import parse_midi
+from midi_practice_analyzer.report import render_html_report
+from midi_practice_analyzer.store import PracticeStore
+
+TOOLS_DIR = Path(__file__).resolve().parent
+_REPORTS_LOCK = threading.Lock()
+_REPORTS: dict[str, str] = {}
+_MAX_CACHED_REPORTS = 20
+
+
+def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = None) -> tuple[dict[str, Any], str]:
+    """Run midi_practice_analyzer on a JSON payload containing base64 MIDI bytes.
+
+    Returns ``(summary_dict, report_html)``.
+    """
+    take_b64 = payload.get("take_b64")
+    if not take_b64 or not isinstance(take_b64, str):
+        raise ValueError("Missing 'take_b64' MIDI payload.")
+
+    take_name = Path(str(payload.get("take_name") or "recording.mid")).name
+    take_bytes = base64.b64decode(take_b64)
+
+    ref_b64 = payload.get("ref_b64")
+    ref_name = Path(str(payload.get("ref_name") or "reference.mid")).name if ref_b64 else None
+    ref_bytes = base64.b64decode(ref_b64) if ref_b64 else None
+
+    subdivision = float(payload.get("subdivision") or 1.0)
+    if subdivision <= 0:
+        raise ValueError("subdivision must be > 0")
+
+    target_bpm_raw = payload.get("target_bpm")
+    target_bpm = float(target_bpm_raw) if target_bpm_raw not in (None, "") else None
+
+    bars_raw = str(payload.get("bars") or "").strip()
+    full_score = bool(payload.get("full_score", False))
+    log_piece = str(payload.get("log_piece") or "").strip()
+    note = str(payload.get("note") or "").strip() or None
+
+    with tempfile.TemporaryDirectory(prefix="midi_viz_") as td:
+        tmp_dir = Path(td)
+        take_path = tmp_dir / take_name
+        take_path.write_bytes(take_bytes)
+
+        score = None
+        if ref_bytes is not None and ref_name is not None:
+            ref_path = tmp_dir / ref_name
+            ref_path.write_bytes(ref_bytes)
+            score = load_reference_score(ref_path)
+            if bars_raw:
+                parts = bars_raw.split("-")
+                start_m = int(parts[0])
+                end_m = int(parts[1]) if len(parts) == 2 else start_m
+                score = slice_reference_score(score, start_m, end_m)
+
+        cfg = AnalysisConfig(target_bpm=target_bpm, subdivision=subdivision)
+        parsed = parse_midi(take_path)
+        excerpt_mode: bool | str = False if (full_score or bars_raw) else "auto"
+        report = analyze_midi(parsed, config=cfg, score=score, excerpt=excerpt_mode)
+        html = render_html_report(parsed, report, score=score)
+
+        logged_id: int | None = None
+        if log_piece:
+            store = PracticeStore(db_path)
+            rec = store.log_take(log_piece, report, note=note)
+            logged_id = rec.id
+
+    sa = report.score_alignment
+    summary: dict[str, Any] = {
+        "take_name": take_name,
+        "ref_name": ref_name,
+        "duration_s": round(report.duration_s, 2),
+        "note_count": report.note_count,
+        "median_bpm": round(report.tempo.median_bpm, 1),
+        "ioi_filtered_cv_pct": round(report.evenness.ioi_filtered_cv * 100.0, 1),
+        "ioi_raw_cv_pct": round(report.evenness.ioi_cv * 100.0, 1),
+        "ioi_pause_count": report.evenness.ioi_pause_count,
+        "velocity_std": round(report.evenness.velocity_std, 1),
+        "lh_mean_velocity": round(report.balance.lh_mean_velocity, 1) if report.balance.lh_mean_velocity is not None else None,
+        "rh_mean_velocity": round(report.balance.rh_mean_velocity, 1) if report.balance.rh_mean_velocity is not None else None,
+        "balance_source": report.balance.source,
+        "sloppy_chords": report.chords.sloppy_count,
+        "pedal_bleeds": len(report.pedal.bleed_events),
+        "logged_take_id": logged_id,
+        "score_alignment": (
+            {
+                "accuracy_pct": round(sa.accuracy_pct, 1),
+                "matched_count": sa.matched_count,
+                "wrong_count": sa.wrong_count,
+                "missed_count": sa.missed_count,
+                "extra_count": sa.extra_count,
+                "mean_abs_timing_ms": round(sa.mean_abs_timing_ms, 1),
+                "is_excerpt": sa.is_excerpt,
+                "measure_range": list(sa.aligned_measure_range),
+                "total_score_measures": sa.total_score_measures,
+                "top_problem_bars": [
+                    {
+                        "measure": b.measure,
+                        "score": b.problem_score,
+                        "bar_bpm": round(b.bar_bpm, 1) if b.bar_bpm is not None else None,
+                        "reasons": b.reasons,
+                    }
+                    for b in sa.problem_bars[:5]
+                ],
+            }
+            if sa is not None
+            else None
+        ),
+    }
+    return summary, html
+
+
+def _store_report(html: str) -> str:
+    report_id = uuid.uuid4().hex[:12]
+    with _REPORTS_LOCK:
+        _REPORTS[report_id] = html
+        while len(_REPORTS) > _MAX_CACHED_REPORTS:
+            oldest = next(iter(_REPORTS))
+            del _REPORTS[oldest]
+    return report_id
+
+
+class VisualizerHandler(SimpleHTTPRequestHandler):
+    """Serves tools/ files plus /api/analyze and cached /reports/<id>.html."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, directory=str(TOOLS_DIR), **kwargs)
+
+    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        raw = json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/":
+            self.path = "/live_visualizer.html"
+            super().do_GET()
+            return
+        if self.path == "/api/health":
+            self._send_json(HTTPStatus.OK, {"ok": True})
+            return
+        if self.path.startswith("/reports/") and self.path.endswith(".html"):
+            rid = self.path.removeprefix("/reports/").removesuffix(".html")
+            with _REPORTS_LOCK:
+                html = _REPORTS.get(rid)
+            if html is None:
+                self.send_error(HTTPStatus.NOT_FOUND, "Report not found or expired")
+                return
+            raw = html.encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/api/analyze":
+            self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 25 * 1024 * 1024:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid payload size"})
+                return
+            raw = self.rfile.read(length)
+            payload = json.loads(raw.decode("utf-8"))
+            summary, html = analyze_payload(payload)
+            rid = _store_report(html)
+            summary["report_url"] = f"/reports/{rid}.html"
+            self._send_json(HTTPStatus.OK, summary)
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Serve live MIDI visualizer with /api/analyze.")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8765, help="Port (default: 8765).")
+    args = parser.parse_args(argv)
+
+    server = ThreadingHTTPServer((args.host, args.port), VisualizerHandler)
+    print(f"Serving MIDI Visualizer + Analyzer on http://{args.host}:{args.port}/live_visualizer.html", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
