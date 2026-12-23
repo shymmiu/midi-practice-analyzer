@@ -36,6 +36,12 @@ from .parser import (
     TimeSignatureEvent,
     parse_midi,
 )
+from .recommend import (
+    ReferenceLibrary,
+    ScoreRecommendation,
+    discover_reference_scores,
+    recommend_references,
+)
 from .record import RecordedEvent, write_recorded_events
 from .report import render_html_report, write_html_report
 from .store import BarDiff, PracticeStore, StoredBarStats, TakeComparison, TakeRecord
@@ -57,9 +63,11 @@ __all__ = [
     "PracticeStore",
     "ProblemBarWeights",
     "RecordedEvent",
+    "ReferenceLibrary",
     "ReferenceScore",
     "ScoreAlignment",
     "ScoreNote",
+    "ScoreRecommendation",
     "ScoreSummary",
     "StoredBarStats",
     "TakeComparison",
@@ -76,6 +84,7 @@ __all__ = [
     "load_musicxml_score",
     "load_reference_score",
     "parse_midi",
+    "recommend_references",
     "render_html_report",
     "transcribe_audio_dsp",
     "transcribe_wav_to_midi",

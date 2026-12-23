@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from dataclasses import asdict
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -26,13 +27,18 @@ from midi_practice_analyzer.align import load_reference_score, slice_reference_s
 from midi_practice_analyzer.audio import transcribe_wav_to_midi
 from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi
 from midi_practice_analyzer.parser import parse_midi
+from midi_practice_analyzer.recommend import ReferenceLibrary, discover_reference_scores
 from midi_practice_analyzer.report import render_html_report
 from midi_practice_analyzer.store import PracticeStore
 
 TOOLS_DIR = Path(__file__).resolve().parent
+REPO_DIR = TOOLS_DIR.parent
+DEFAULT_SCORE_DIRS = [REPO_DIR / "scores", Path.home() / "Downloads", Path.home() / "Music"]
 _REPORTS_LOCK = threading.Lock()
 _REPORTS: dict[str, str] = {}
 _MAX_CACHED_REPORTS = 20
+_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
+_LIBRARY = ReferenceLibrary(DEFAULT_SCORE_DIRS)
 
 
 def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = None) -> tuple[dict[str, Any], str]:
@@ -48,8 +54,18 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
     take_bytes = base64.b64decode(take_b64)
 
     ref_b64 = payload.get("ref_b64")
+    ref_path_arg = str(payload.get("ref_path") or "").strip()
     ref_name = Path(str(payload.get("ref_name") or "reference.mid")).name if ref_b64 else None
     ref_bytes = base64.b64decode(ref_b64) if ref_b64 else None
+
+    resolved_server_ref: Path | None = None
+    if not ref_bytes and ref_path_arg:
+        allowed = {p.resolve() for p in discover_reference_scores(_LIBRARY.search_dirs)}
+        cand = Path(ref_path_arg).resolve()
+        if cand not in allowed:
+            raise ValueError(f"Reference score not in allowed score directories: {cand.name}")
+        resolved_server_ref = cand
+        ref_name = cand.name
 
     subdivision = float(payload.get("subdivision") or 1.0)
     if subdivision <= 0:
@@ -68,9 +84,8 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
         take_path = tmp_dir / take_name
         take_path.write_bytes(take_bytes)
 
-        audio_exts = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
         transcribed_backend: str | None = None
-        if take_path.suffix.lower() in audio_exts:
+        if take_path.suffix.lower() in _AUDIO_EXTS:
             midi_out = tmp_dir / f"{take_path.stem}.mid"
             audio_backend = str(payload.get("audio_backend") or "auto")
             take_path, _tnotes, transcribed_backend = transcribe_wav_to_midi(
@@ -82,11 +97,14 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
             ref_path = tmp_dir / ref_name
             ref_path.write_bytes(ref_bytes)
             score = load_reference_score(ref_path)
-            if bars_raw:
-                parts = bars_raw.split("-")
-                start_m = int(parts[0])
-                end_m = int(parts[1]) if len(parts) == 2 else start_m
-                score = slice_reference_score(score, start_m, end_m)
+        elif resolved_server_ref is not None:
+            score = load_reference_score(resolved_server_ref)
+
+        if score is not None and bars_raw:
+            parts = bars_raw.split("-")
+            start_m = int(parts[0])
+            end_m = int(parts[1]) if len(parts) == 2 else start_m
+            score = slice_reference_score(score, start_m, end_m)
 
         cfg = AnalysisConfig(target_bpm=target_bpm, subdivision=subdivision)
         parsed = parse_midi(take_path)
@@ -146,6 +164,35 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
     return summary, html
 
 
+def recommend_payload(
+    payload: dict[str, Any],
+    *,
+    library: ReferenceLibrary | None = None,
+) -> dict[str, Any]:
+    """Recommend best-matching reference scores for a base64 MIDI/audio take."""
+    take_b64 = payload.get("take_b64")
+    if not take_b64 or not isinstance(take_b64, str):
+        raise ValueError("Missing 'take_b64' payload.")
+
+    take_name = Path(str(payload.get("take_name") or "recording.mid")).name
+    take_bytes = base64.b64decode(take_b64)
+    top_k = int(payload.get("top_k") or 3)
+    lib = library or _LIBRARY
+
+    with tempfile.TemporaryDirectory(prefix="midi_rec_") as td:
+        tmp_dir = Path(td)
+        take_path = tmp_dir / take_name
+        take_path.write_bytes(take_bytes)
+        if take_path.suffix.lower() in _AUDIO_EXTS:
+            midi_out = tmp_dir / f"{take_path.stem}.mid"
+            audio_backend = str(payload.get("audio_backend") or "auto")
+            take_path, _, _ = transcribe_wav_to_midi(take_path, midi_out, backend=audio_backend)
+        parsed = parse_midi(take_path)
+        recs = lib.recommend(parsed, top_k=top_k)
+
+    return {"recommendations": [asdict(r) for r in recs]}
+
+
 def _store_report(html: str) -> str:
     report_id = uuid.uuid4().hex[:12]
     with _REPORTS_LOCK:
@@ -195,7 +242,7 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path != "/api/analyze":
+        if self.path not in ("/api/analyze", "/api/recommend"):
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
             return
         try:
@@ -205,6 +252,10 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
                 return
             raw = self.rfile.read(length)
             payload = json.loads(raw.decode("utf-8"))
+            if self.path == "/api/recommend":
+                result = recommend_payload(payload)
+                self._send_json(HTTPStatus.OK, result)
+                return
             summary, html = analyze_payload(payload)
             rid = _store_report(html)
             summary["report_url"] = f"/reports/{rid}.html"
@@ -217,7 +268,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serve live MIDI visualizer with /api/analyze.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8765, help="Port (default: 8765).")
+    parser.add_argument(
+        "--scores-dir",
+        action="append",
+        default=None,
+        help="Additional directory to scan for reference score recommendations.",
+    )
     args = parser.parse_args(argv)
+
+    if args.scores_dir:
+        for d in args.scores_dir:
+            p = Path(d).expanduser()
+            if p not in _LIBRARY.search_dirs:
+                _LIBRARY.search_dirs.insert(0, p)
 
     server = ThreadingHTTPServer((args.host, args.port), VisualizerHandler)
     print(f"Serving MIDI Visualizer + Analyzer on http://{args.host}:{args.port}/live_visualizer.html", flush=True)

@@ -481,6 +481,36 @@
     text-decoration: none;
   }
   .res-link:hover { text-decoration: underline; }
+  .rec-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+  .rec-chip {
+    background: #142235;
+    border: 1px solid #2b4464;
+    color: #cbd5e1;
+    border-radius: 999px;
+    padding: 3px 10px;
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .rec-chip:hover {
+    border-color: var(--lh);
+    background: #1a2f4a;
+    color: #f8fafc;
+  }
+  .rec-chip.selected {
+    border-color: var(--good);
+    background: rgba(52, 211, 153, 0.16);
+    color: #a7f3d0;
+  }
+  .rec-status {
+    font-size: 11px;
+    color: var(--muted);
+  }
 </style>
 </head>
 <body>
@@ -608,10 +638,12 @@
       <label>Reference Score (.mid / .musicxml / .mxl — optional)</label>
       <div class="field-row">
         <div id="refFileChip" class="file-chip">None (score-free analysis)</div>
-        <button id="pickRefBtn" type="button">Choose Reference…</button>
+        <button id="autoDetectRefBtn" type="button" title="Find the closest matching score in Downloads / Music / scores">Auto-Detect</button>
+        <button id="pickRefBtn" type="button">Browse…</button>
         <button id="clearRefBtn" type="button" title="Clear reference score">✕</button>
         <input id="refFileInput" type="file" accept=".mid,.midi,.xml,.musicxml,.mxl" hidden>
       </div>
+      <div id="recList" class="rec-list"></div>
     </div>
 
     <div class="grid-3">
@@ -690,9 +722,11 @@
   const pickTakeBtn = document.getElementById('pickTakeBtn');
   const takeFileInput = document.getElementById('takeFileInput');
   const refFileChip = document.getElementById('refFileChip');
+  const autoDetectRefBtn = document.getElementById('autoDetectRefBtn');
   const pickRefBtn = document.getElementById('pickRefBtn');
   const clearRefBtn = document.getElementById('clearRefBtn');
   const refFileInput = document.getElementById('refFileInput');
+  const recList = document.getElementById('recList');
   const subdivInput = document.getElementById('subdivInput');
   const targetBpmInput = document.getElementById('targetBpmInput');
   const barsInput = document.getElementById('barsInput');
@@ -1277,6 +1311,8 @@
   // Analyze modal state & helpers
   let selectedTakeFile = null; // { name, bytes: Uint8Array }
   let selectedRefFile = null;  // { name, bytes: Uint8Array }
+  let selectedRefPath = null;  // { name, path } chosen from server recommendations
+  let lastRecommendedFor = null;
 
   function bytesToBase64(bytes) {
     let binary = '';
@@ -1289,6 +1325,83 @@
 
   function hasRecordedTake() {
     return recordedEvents.length > 0 || recordedWavBytes !== null;
+  }
+
+  function currentTakePayload() {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    if (srcRecorded.checked) {
+      if (recordedWavBytes && (micMode || recordedEvents.length === 0)) {
+        return { name: `acoustic-take-${ts}.wav`, bytes: recordedWavBytes, key: `wav:${recordedWavBytes.length}` };
+      }
+      const bytes = buildMidiBytes();
+      return bytes ? { name: `live-take-${ts}.mid`, bytes, key: `mid:${recordedEvents.length}` } : null;
+    }
+    if (selectedTakeFile) {
+      return { name: selectedTakeFile.name, bytes: selectedTakeFile.bytes, key: `file:${selectedTakeFile.name}:${selectedTakeFile.bytes.length}` };
+    }
+    return null;
+  }
+
+  function selectRecommendedRef(rec) {
+    selectedRefFile = null;
+    refFileInput.value = '';
+    selectedRefPath = { name: rec.name, path: rec.path };
+    refFileChip.textContent = `${rec.name} (${rec.confidence_pct}% match)`;
+    refFileChip.classList.add('loaded');
+    for (const chip of recList.querySelectorAll('.rec-chip')) {
+      chip.classList.toggle('selected', chip.dataset.path === rec.path);
+    }
+  }
+
+  async function fetchRecommendations({ autoSelectTop = false } = {}) {
+    const take = currentTakePayload();
+    if (!take) {
+      recList.innerHTML = '<span class="rec-status">Record or choose a take first to detect matching scores.</span>';
+      return;
+    }
+    lastRecommendedFor = take.key;
+    autoDetectRefBtn.disabled = true;
+    recList.innerHTML = '<span class="rec-status">Matching against your reference scores…</span>';
+
+    try {
+      const resp = await fetch('/api/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          take_name: take.name,
+          take_b64: bytesToBase64(take.bytes),
+          top_k: 3,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      const recs = data.recommendations || [];
+      recList.innerHTML = '';
+      if (recs.length === 0) {
+        recList.innerHTML = '<span class="rec-status">No reference scores found in Downloads / Music / scores.</span>';
+        return;
+      }
+      recs.forEach((rec, idx) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'rec-chip';
+        btn.dataset.path = rec.path;
+        btn.textContent = `${idx === 0 ? '★ ' : ''}${rec.name} · ${rec.confidence_pct}%`;
+        btn.title = `${rec.measure_count} bars, ${rec.note_count} notes — click to select`;
+        btn.addEventListener('click', () => selectRecommendedRef(rec));
+        if (selectedRefPath && selectedRefPath.path === rec.path) {
+          btn.classList.add('selected');
+        }
+        recList.appendChild(btn);
+      });
+      if (autoSelectTop && !selectedRefFile && !selectedRefPath && recs[0].confidence_pct >= 65) {
+        selectRecommendedRef(recs[0]);
+      }
+    } catch (err) {
+      recList.innerHTML = `<span class="rec-status">Auto-detect unavailable: ${err.message}</span>`;
+    } finally {
+      autoDetectRefBtn.disabled = false;
+    }
   }
 
   function syncTakeSourceUI() {
@@ -1316,6 +1429,11 @@
     }
     syncTakeSourceUI();
     analyzeModal.classList.add('open');
+    // Auto-recommend immediately for MIDI takes (instant); audio takes use the Auto-Detect button.
+    const take = currentTakePayload();
+    if (take && take.name.toLowerCase().endsWith('.mid') && take.key !== lastRecommendedFor) {
+      fetchRecommendations({ autoSelectTop: true });
+    }
   }
 
   function closeAnalyzeModal() {
@@ -1340,46 +1458,40 @@
     takeFileChip.classList.add('loaded');
     srcFile.checked = true;
     syncTakeSourceUI();
+    if (/\.midi?$/i.test(f.name)) {
+      fetchRecommendations({ autoSelectTop: true });
+    }
   });
+
+  autoDetectRefBtn.addEventListener('click', () => fetchRecommendations({ autoSelectTop: true }));
 
   pickRefBtn.addEventListener('click', () => refFileInput.click());
   refFileInput.addEventListener('change', async () => {
     const f = refFileInput.files && refFileInput.files[0];
     if (!f) return;
     selectedRefFile = { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) };
+    selectedRefPath = null;
     refFileChip.textContent = `${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
     refFileChip.classList.add('loaded');
+    for (const chip of recList.querySelectorAll('.rec-chip')) chip.classList.remove('selected');
   });
   clearRefBtn.addEventListener('click', () => {
     selectedRefFile = null;
+    selectedRefPath = null;
     refFileInput.value = '';
     refFileChip.textContent = 'None (score-free analysis)';
     refFileChip.classList.remove('loaded');
+    for (const chip of recList.querySelectorAll('.rec-chip')) chip.classList.remove('selected');
   });
 
   runAnalyzeBtn.addEventListener('click', async () => {
     analyzeResult.className = 'analyze-result';
     analyzeResult.innerHTML = '';
 
-    let takeName = '';
-    let takeBytes = null;
-    if (srcRecorded.checked) {
-      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      if (recordedWavBytes && (micMode || recordedEvents.length === 0)) {
-        takeBytes = recordedWavBytes;
-        takeName = `acoustic-take-${ts}.wav`;
-      } else {
-        takeBytes = buildMidiBytes();
-        takeName = `live-take-${ts}.mid`;
-      }
-    } else if (selectedTakeFile) {
-      takeBytes = selectedTakeFile.bytes;
-      takeName = selectedTakeFile.name;
-    }
-
-    if (!takeBytes) {
+    const take = currentTakePayload();
+    if (!take) {
       analyzeResult.className = 'analyze-result visible error';
-      analyzeResult.textContent = 'Record a take or choose a .mid recording file first.';
+      analyzeResult.textContent = 'Record a take or choose a .mid / audio file first.';
       return;
     }
 
@@ -1388,8 +1500,8 @@
 
     try {
       const body = {
-        take_name: takeName,
-        take_b64: bytesToBase64(takeBytes),
+        take_name: take.name,
+        take_b64: bytesToBase64(take.bytes),
         subdivision: Number(subdivInput.value) || 1,
         target_bpm: targetBpmInput.value ? Number(targetBpmInput.value) : null,
         bars: barsInput.value.trim(),
@@ -1398,6 +1510,8 @@
       if (selectedRefFile) {
         body.ref_name = selectedRefFile.name;
         body.ref_b64 = bytesToBase64(selectedRefFile.bytes);
+      } else if (selectedRefPath) {
+        body.ref_path = selectedRefPath.path;
       }
 
       const resp = await fetch('/api/analyze', {
