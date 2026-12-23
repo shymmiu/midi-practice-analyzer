@@ -739,6 +739,18 @@
   let audioCtx = null;
   const activeOscs = new Map();
 
+  // Microphone (Acoustic) mode state
+  const MIC_INPUT_ID = '__mic__';
+  let micMode = false;
+  let micStream = null;
+  let micAudioCtx = null;
+  let micAnalyser = null;
+  let micFreqData = null;
+  let micRecorder = null;
+  let micChunks = [];
+  let recordedWavBytes = null; // Uint8Array of encoded 16-bit PCM WAV
+  let micActivePitches = new Set();
+
   let pedalDown = false;
   let pedalValue = 0;
 
@@ -1043,13 +1055,180 @@
     }
   }
 
+  function stopMicrophone() {
+    if (micRecorder && micRecorder.state !== 'inactive') {
+      try { micRecorder.stop(); } catch (_) {}
+    }
+    micRecorder = null;
+    if (micStream) {
+      for (const tr of micStream.getTracks()) tr.stop();
+      micStream = null;
+    }
+    if (micAudioCtx) {
+      micAudioCtx.close().catch(() => {});
+      micAudioCtx = null;
+    }
+    micAnalyser = null;
+    micFreqData = null;
+    const now = performance.now();
+    for (const p of Array.from(micActivePitches)) {
+      handleNoteOff(p, 0, now);
+    }
+    micActivePitches.clear();
+    micMode = false;
+  }
+
+  async function startMicrophone() {
+    stopMicrophone();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('error', 'Mic unsupported', 'Microphone capture is not available in this browser.');
+      return;
+    }
+    try {
+      setStatus('', 'Requesting mic…', 'Allow microphone access to capture acoustic piano audio.');
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      });
+      micAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = micAudioCtx.createMediaStreamSource(micStream);
+      micAnalyser = micAudioCtx.createAnalyser();
+      micAnalyser.fftSize = 8192;
+      micAnalyser.smoothingTimeConstant = 0.45;
+      src.connect(micAnalyser);
+      micFreqData = new Float32Array(micAnalyser.frequencyBinCount);
+      micMode = true;
+      exportBtn.textContent = recordedWavBytes ? 'Export .wav' : 'Export .wav';
+      setStatus('connected', 'Mic Active', 'Listening on <strong>Microphone (Acoustic)</strong> — play to preview keys, or hit <strong>● Record</strong> then <strong>Analyze…</strong> (uses basic-pitch).');
+    } catch (err) {
+      stopMicrophone();
+      setStatus('error', 'Mic denied', `Microphone access failed: ${err.message}`);
+    }
+  }
+
+  function pollMicVisualizer(nowMs) {
+    if (!micMode || !micAnalyser || !micFreqData || !micAudioCtx) return;
+    micAnalyser.getFloatFrequencyData(micFreqData);
+    const sr = micAudioCtx.sampleRate;
+    const binHz = sr / micAnalyser.fftSize;
+    const maxBin = micFreqData.length - 1;
+
+    // Sample magnitude (dB) at each MIDI key fundamental (21..108).
+    const keyDb = new Float32Array(NOTE_MAX - NOTE_MIN + 1);
+    for (let p = NOTE_MIN; p <= NOTE_MAX; p++) {
+      const f0 = 440 * Math.pow(2, (p - 69) / 12);
+      const b = Math.round(f0 / binHz);
+      if (b < 2 || b > maxBin) {
+        keyDb[p - NOTE_MIN] = -120;
+        continue;
+      }
+      const lo = Math.max(1, b - 1);
+      const hi = Math.min(maxBin, b + 1);
+      let best = -120;
+      for (let i = lo; i <= hi; i++) {
+        if (micFreqData[i] > best) best = micFreqData[i];
+      }
+      keyDb[p - NOTE_MIN] = best;
+    }
+
+    // Pick top local pitch-axis peaks above -46 dB with harmonic overtone suppression.
+    const cands = [];
+    for (let i = 1; i < keyDb.length - 1; i++) {
+      const db = keyDb[i];
+      if (db > -46 && db >= keyDb[i - 1] && db >= keyDb[i + 1]) {
+        cands.push({ pitch: NOTE_MIN + i, db });
+      }
+    }
+    cands.sort((a, b) => a.pitch - b.pitch);
+    const detected = new Map();
+    const harmonics = [12, 19, 24];
+    for (const c of cands) {
+      let isOvertone = false;
+      for (const h of harmonics) {
+        const fundDb = detected.get(c.pitch - h);
+        if (fundDb !== undefined && c.db < fundDb + 2) {
+          isOvertone = true;
+          break;
+        }
+      }
+      if (!isOvertone) detected.set(c.pitch, c.db);
+    }
+
+    // Limit to strongest 4 simultaneous preview keys to keep visual display tidy.
+    const topPitches = Array.from(detected.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4);
+    const nextSet = new Set(topPitches.map(([p]) => p));
+
+    // Trigger newly detected notes (visual only; audio recording uses MediaRecorder).
+    for (const [p, db] of topPitches) {
+      if (!micActivePitches.has(p)) {
+        const vel = Math.max(40, Math.min(115, Math.round(((db + 52) / 36) * 110)));
+        const wasRec = recording;
+        recording = false;
+        handleNoteOn(p, vel, 0, nowMs);
+        recording = wasRec;
+        micActivePitches.add(p);
+      }
+    }
+    for (const p of Array.from(micActivePitches)) {
+      const db = keyDb[p - NOTE_MIN];
+      if (!nextSet.has(p) && db < -54) {
+        const wasRec = recording;
+        recording = false;
+        handleNoteOff(p, 0, nowMs);
+        recording = wasRec;
+        micActivePitches.delete(p);
+      }
+    }
+  }
+
+  function encodeMonoWav(samples, sampleRate) {
+    const numSamples = samples.length;
+    const buf = new ArrayBuffer(44 + numSamples * 2);
+    const view = new DataView(buf);
+    const writeStr = (off, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+    };
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + numSamples * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, numSamples * 2, true);
+    let offset = 44;
+    for (let i = 0; i < numSamples; i++) {
+      const clamped = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+      offset += 2;
+    }
+    return new Uint8Array(buf);
+  }
+
   function connectInput(inputId) {
     if (activeInput) {
       activeInput.onmidimessage = null;
       activeInput = null;
     }
+    if (inputId === MIC_INPUT_ID) {
+      startMicrophone();
+      return;
+    }
+    stopMicrophone();
+    exportBtn.textContent = 'Export .mid';
+
     if (!midiAccess || !inputId) {
-      setStatus('', 'No device', 'No MIDI input selected. Plug in your USB-MIDI controller or click the keys below.');
+      setStatus('', 'No device', 'No MIDI input selected. Plug in your USB-MIDI controller, pick Microphone, or click the keys below.');
       return;
     }
     const inp = midiAccess.inputs.get(inputId);
@@ -1063,15 +1242,6 @@
     const prev = inputSelect.value;
     inputSelect.innerHTML = '';
     const inputs = Array.from(midiAccess ? midiAccess.inputs.values() : []);
-
-    if (inputs.length === 0) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = '(none detected)';
-      inputSelect.appendChild(opt);
-      connectInput('');
-      return;
-    }
 
     let preferred = null;
     let fallbackNonThrough = null;
@@ -1088,6 +1258,29 @@
         preferred = inp.id;
       }
     }
+
+    // Always append Microphone (Acoustic) option.
+    const micOpt = document.createElement('option');
+    micOpt.value = MIC_INPUT_ID;
+    micOpt.textContent = '🎤 Microphone (Acoustic)';
+    inputSelect.appendChild(micOpt);
+
+    if (prev === MIC_INPUT_ID) {
+      inputSelect.value = MIC_INPUT_ID;
+      if (!micMode) connectInput(MIC_INPUT_ID);
+      return;
+    }
+
+    if (inputs.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(no MIDI device)';
+      inputSelect.insertBefore(opt, micOpt);
+      inputSelect.value = '';
+      connectInput('');
+      return;
+    }
+
     const chosen = preferred || fallbackNonThrough || inputs[0].id;
     inputSelect.value = chosen;
     connectInput(chosen);
@@ -1095,7 +1288,8 @@
 
   async function initMidi() {
     if (!navigator.requestMIDIAccess) {
-      setStatus('error', 'Unsupported', 'Web MIDI is not available in this browser. Open this page in <strong>Google Chrome / Chromium</strong>.');
+      populateInputs();
+      setStatus('', 'Mic / Preview', 'Web MIDI unavailable in this browser — pick <strong>🎤 Microphone (Acoustic)</strong> or open in Chrome/Firefox.');
       return;
     }
     try {
@@ -1103,7 +1297,8 @@
       midiAccess.onstatechange = () => populateInputs();
       populateInputs();
     } catch (err) {
-      setStatus('error', 'Permission denied', `MIDI access failed: ${err.message}. Try serving on <code>http://127.0.0.1</code> in Chrome.`);
+      populateInputs();
+      setStatus('error', 'MIDI denied', `MIDI access failed: ${err.message}. You can still use <strong>🎤 Microphone (Acoustic)</strong>.`);
     }
   }
 
@@ -1155,13 +1350,23 @@
   }
 
   function exportMidi() {
+    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    if (recordedWavBytes && (micMode || recordedEvents.length === 0)) {
+      const blob = new Blob([recordedWavBytes], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `acoustic-take-${ts}.wav`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return;
+    }
     const data = buildMidiBytes();
     if (!data) return;
 
     const blob = new Blob([data], { type: 'audio/midi' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     a.href = url;
     a.download = `practice-take-${ts}.mid`;
     a.click();
@@ -1181,17 +1386,29 @@
     return btoa(binary);
   }
 
+  function hasRecordedTake() {
+    return recordedEvents.length > 0 || recordedWavBytes !== null;
+  }
+
   function syncTakeSourceUI() {
-    const hasRecorded = recordedEvents.length > 0;
-    srcRecorded.disabled = !hasRecorded;
-    if (!hasRecorded && srcRecorded.checked) {
+    const hasRec = hasRecordedTake();
+    srcRecorded.disabled = !hasRec;
+    const lblSpan = srcRecorded.nextElementSibling;
+    if (lblSpan) {
+      if (recordedWavBytes && (micMode || recordedEvents.length === 0)) {
+        lblSpan.textContent = 'Current mic recording (.wav)';
+      } else {
+        lblSpan.textContent = 'Current recorded take (.mid)';
+      }
+    }
+    if (!hasRec && srcRecorded.checked) {
       srcFile.checked = true;
     }
     takeFileRow.style.display = srcFile.checked ? 'flex' : 'none';
   }
 
   function openAnalyzeModal() {
-    if (recordedEvents.length > 0) {
+    if (hasRecordedTake()) {
       srcRecorded.checked = true;
     } else {
       srcFile.checked = true;
@@ -1246,9 +1463,14 @@
     let takeName = '';
     let takeBytes = null;
     if (srcRecorded.checked) {
-      takeBytes = buildMidiBytes();
       const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      takeName = `live-take-${ts}.mid`;
+      if (recordedWavBytes && (micMode || recordedEvents.length === 0)) {
+        takeBytes = recordedWavBytes;
+        takeName = `acoustic-take-${ts}.wav`;
+      } else {
+        takeBytes = buildMidiBytes();
+        takeName = `live-take-${ts}.mid`;
+      }
     } else if (selectedTakeFile) {
       takeBytes = selectedTakeFile.bytes;
       takeName = selectedTakeFile.name;
@@ -1353,17 +1575,53 @@
       recording = true;
       recordStartMs = performance.now();
       recordedEvents = [];
+      recordedWavBytes = null;
       exportBtn.disabled = true;
       recBtn.textContent = '■ Stop';
       recBtn.classList.add('recording');
+
+      if (micMode && micStream) {
+        micChunks = [];
+        micRecorder = new MediaRecorder(micStream);
+        micRecorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) micChunks.push(ev.data);
+        };
+        micRecorder.onstop = async () => {
+          try {
+            const rawBlob = new Blob(micChunks, { type: micRecorder?.mimeType || 'audio/webm' });
+            const arrBuf = await rawBlob.arrayBuffer();
+            const decCtx = new (window.AudioContext || window.webkitAudioContext)();
+            const decoded = await decCtx.decodeAudioData(arrBuf);
+            // Downmix to mono Float32Array
+            const nCh = decoded.numberOfChannels;
+            const len = decoded.length;
+            const mono = new Float32Array(len);
+            for (let ch = 0; ch < nCh; ch++) {
+              const chData = decoded.getChannelData(ch);
+              for (let i = 0; i < len; i++) mono[i] += chData[i] / nCh;
+            }
+            recordedWavBytes = encodeMonoWav(mono, decoded.sampleRate);
+            decCtx.close().catch(() => {});
+            exportBtn.textContent = 'Export .wav';
+            exportBtn.disabled = false;
+          } catch (err) {
+            setStatus('error', 'Encode error', `Failed to encode mic recording: ${err.message}`);
+          }
+        };
+        micRecorder.start(250);
+      }
     } else {
       recording = false;
-      const tMs = performance.now() - recordStartMs;
-      // Flush any still-open notes/pedal cleanly into the recorded take
-      for (const [p, s] of liveKeys.entries()) {
-        if (s.keyDown) recordedEvents.push({ tMs, bytes: [0x80 | (s.channel & 0x0f), p, 0] });
+      if (micMode && micRecorder && micRecorder.state !== 'inactive') {
+        micRecorder.stop();
+      } else {
+        const tMs = performance.now() - recordStartMs;
+        // Flush any still-open notes/pedal cleanly into the recorded take
+        for (const [p, s] of liveKeys.entries()) {
+          if (s.keyDown) recordedEvents.push({ tMs, bytes: [0x80 | (s.channel & 0x0f), p, 0] });
+        }
+        if (pedalDown) recordedEvents.push({ tMs, bytes: [0xb0, 64, 0] });
       }
-      if (pedalDown) recordedEvents.push({ tMs, bytes: [0xb0, 64, 0] });
       recBtn.textContent = '● Record';
       recBtn.classList.remove('recording');
     }
@@ -1435,6 +1693,7 @@
   // Render loop (scrolling upward from the keyboard)
   function render() {
     const now = performance.now();
+    if (micMode) pollMicVisualizer(now);
     const w = rollCanvas.clientWidth;
     const h = rollCanvas.clientHeight;
     const windowMs = historySec * 1000;
@@ -1538,8 +1797,13 @@
     // Update recording timer
     if (recording) {
       const secs = (now - recordStartMs) / 1000;
-      recInfo.textContent = `REC ${secs.toFixed(1)}s · ${recordedEvents.length} ev`;
+      recInfo.textContent = micMode
+        ? `REC MIC ${secs.toFixed(1)}s`
+        : `REC ${secs.toFixed(1)}s · ${recordedEvents.length} ev`;
       recInfo.style.color = '#fca5a5';
+    } else if (recordedWavBytes && (micMode || recordedEvents.length === 0)) {
+      recInfo.textContent = `MIC WAV READY · ${(recordedWavBytes.length / 1024).toFixed(0)} KB`;
+      recInfo.style.color = 'var(--good)';
     } else if (recordedEvents.length > 0) {
       recInfo.textContent = `TAKE READY · ${recordedEvents.length} ev`;
       recInfo.style.color = 'var(--muted)';
