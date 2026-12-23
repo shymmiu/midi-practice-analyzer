@@ -49,12 +49,17 @@ def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
     )
 
     e = report.evenness
+    pause_note = (
+        f" | filtered CV {e.ioi_filtered_cv * 100:.1f}% (excl. {e.ioi_pause_count} pauses)"
+        if e.ioi_pause_count > 0
+        else ""
+    )
     lines.extend(
         [
             "",
             "Evenness",
-            f"  IOI: mean {e.ioi_mean_s * 1000:.1f} ms | std {e.ioi_std_s * 1000:.1f} ms | "
-            f"CV {e.ioi_cv * 100:.1f}% (worst window {e.worst_window_ioi_cv * 100:.1f}%)",
+            f"  IOI: median {e.ioi_median_s * 1000:.1f} ms (IQR {e.ioi_iqr_s * 1000:.1f} ms) | "
+            f"mean {e.ioi_mean_s * 1000:.1f} ms | raw CV {e.ioi_cv * 100:.1f}%{pause_note}",
             f"  Velocity: mean {e.velocity_mean:.1f} | std {e.velocity_std:.1f} | "
             f"worst window std {e.worst_window_velocity_std:.1f}",
         ]
@@ -116,7 +121,8 @@ def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
                 f"  Accuracy: {sa.accuracy_pct:.1f}% | Matched: {sa.matched_count} | "
                 f"Wrong: {sa.wrong_count} | Missed: {sa.missed_count} | Extra: {sa.extra_count}",
                 f"  Pace ratio (perf/ref): {sa.tempo_ratio:.2f}x | "
-                f"Mean |timing offset|: {sa.mean_abs_timing_ms:.1f} ms",
+                f"Mean |local timing|: {sa.mean_abs_timing_ms:.1f} ms | "
+                f"Global drift: {sa.mean_abs_global_drift_ms:.0f} ms",
             ]
         )
         if sa.problem_bars:

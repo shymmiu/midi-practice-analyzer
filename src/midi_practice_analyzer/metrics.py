@@ -61,6 +61,7 @@ class AnalysisConfig:
     imbalance_threshold_diff: float = 12.0
     velocity_evenness_threshold_std: float = 10.0
     ioi_evenness_threshold_cv: float = 0.08
+    ioi_pause_multiplier: float = 2.5
     pedal_bleed_min_overlap_s: float = 0.10
     pedal_bleed_min_new_pcs: int = 2
     dtw: DTWConfig = field(default_factory=DTWConfig)
@@ -99,6 +100,11 @@ class EvennessMetrics:
     velocity_cv: float
     worst_window_velocity_std: float
     note_count: int
+    ioi_median_s: float = 0.0
+    ioi_iqr_s: float = 0.0
+    ioi_filtered_cv: float = 0.0
+    worst_window_filtered_ioi_cv: float = 0.0
+    ioi_pause_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,10 +170,11 @@ class BarStats:
     extra_count: int
     bar_bpm: float | None
     bpm_delta_pct: float | None
-    mean_abs_timing_ms: float | None
+    mean_abs_timing_ms: float | None  # local bar-internal timing error
     velocity_std: float | None
     problem_score: float
     reasons: list[str]
+    mean_global_drift_ms: float | None = None  # informational cumulative drift
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +188,7 @@ class ScoreSummary:
     missed_count: int
     accuracy_pct: float
     tempo_ratio: float
-    mean_abs_timing_ms: float
+    mean_abs_timing_ms: float  # mean |local bar-internal timing offset|
     bar_stats: list[BarStats]
     problem_bars: list[BarStats]
     is_excerpt: bool = False
@@ -189,6 +196,7 @@ class ScoreSummary:
     aligned_measure_range: tuple[int, int] = (0, 0)
     measure_bounds_s: list[tuple[int, float, float]] = field(default_factory=list)
     aligned_notes: list[AlignedNote] = field(default_factory=list)
+    mean_abs_global_drift_ms: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,14 +327,36 @@ def _compute_evenness_metrics(
         ioi_mean = float(np.mean(iois))
         ioi_std = float(np.std(iois))
         ioi_cv = ioi_std / ioi_mean if ioi_mean > 0 else 0.0
+        ioi_median = float(np.median(iois))
+        q75, q25 = np.percentile(iois, [75, 25])
+        ioi_iqr = float(q75 - q25)
+
         w = max(2, min(cfg.evenness_window_notes, iois.size))
         worst_ioi_cv = max(
             float(np.std(iois[i : i + w]) / np.mean(iois[i : i + w]))
             for i in range(iois.size - w + 1)
             if np.mean(iois[i : i + w]) > 0
         ) if iois.size >= 2 else ioi_cv
+
+        # Pause-filtered IOI CV: exclude inter-phrase pauses exceeding pause_multiplier * median.
+        pause_cutoff = ioi_median * cfg.ioi_pause_multiplier
+        filtered = iois[iois <= pause_cutoff]
+        pause_count = int(iois.size - filtered.size)
+        if filtered.size >= 2 and np.mean(filtered) > 0:
+            ioi_filtered_cv = float(np.std(filtered) / np.mean(filtered))
+            wf = max(2, min(cfg.evenness_window_notes, filtered.size))
+            worst_filtered_ioi_cv = max(
+                float(np.std(filtered[i : i + wf]) / np.mean(filtered[i : i + wf]))
+                for i in range(filtered.size - wf + 1)
+                if np.mean(filtered[i : i + wf]) > 0
+            )
+        else:
+            ioi_filtered_cv = ioi_cv
+            worst_filtered_ioi_cv = worst_ioi_cv
     else:
         ioi_mean = ioi_std = ioi_cv = worst_ioi_cv = 0.0
+        ioi_median = ioi_iqr = ioi_filtered_cv = worst_filtered_ioi_cv = 0.0
+        pause_count = 0
 
     vels = np.asarray([n.velocity for n in notes], dtype=float)
     if vels.size > 0:
@@ -351,6 +381,11 @@ def _compute_evenness_metrics(
         velocity_cv=vel_cv,
         worst_window_velocity_std=worst_vel_std,
         note_count=len(notes),
+        ioi_median_s=ioi_median,
+        ioi_iqr_s=ioi_iqr,
+        ioi_filtered_cv=ioi_filtered_cv,
+        worst_window_filtered_ioi_cv=worst_filtered_ioi_cv,
+        ioi_pause_count=pause_count,
     )
 
 
@@ -584,6 +619,9 @@ def _compute_score_summary(
         abs_offsets = [abs(a.timing_offset_ms) for a in matched if a.timing_offset_ms is not None]
         mean_abs_timing_ms = float(np.mean(abs_offsets)) if abs_offsets else None
 
+        global_drifts = [a.global_drift_ms for a in matched if a.global_drift_ms is not None]
+        mean_global_drift_ms = float(np.mean(global_drifts)) if global_drifts else None
+
         played_vels = [a.perf_velocity for a in items if a.perf_velocity is not None]
         vel_std = float(np.std(played_vels)) if len(played_vels) >= 2 else None
 
@@ -621,7 +659,7 @@ def _compute_score_summary(
         if mean_abs_timing_ms is not None and mean_abs_timing_ms > w.timing_offset_deadband_ms:
             excess_ms = mean_abs_timing_ms - w.timing_offset_deadband_ms
             score_val += (excess_ms / 25.0) * w.timing_offset_per_25ms
-            reasons.append(f"timing offset {mean_abs_timing_ms:.0f} ms")
+            reasons.append(f"local timing offset {mean_abs_timing_ms:.0f} ms")
 
         if vel_std is not None and vel_std > w.evenness_deadband_vel_std:
             excess_std = vel_std - w.evenness_deadband_vel_std
@@ -641,6 +679,7 @@ def _compute_score_summary(
                 velocity_std=vel_std,
                 problem_score=round(score_val, 3),
                 reasons=reasons,
+                mean_global_drift_ms=mean_global_drift_ms,
             )
         )
 
@@ -668,6 +707,7 @@ def _compute_score_summary(
         aligned_measure_range=alignment.aligned_measure_range,
         measure_bounds_s=list(alignment.measure_bounds_s),
         aligned_notes=list(alignment.aligned_notes),
+        mean_abs_global_drift_ms=alignment.mean_abs_global_drift_ms,
     )
 
 
@@ -704,11 +744,16 @@ def _build_observations(
             f"threshold {cfg.velocity_evenness_threshold_std:.1f})"
         )
 
-    if evenness.worst_window_ioi_cv >= cfg.ioi_evenness_threshold_cv:
+    if evenness.worst_window_filtered_ioi_cv >= cfg.ioi_evenness_threshold_cv:
+        pause_note = (
+            f" (excl. {evenness.ioi_pause_count} pauses; raw CV {evenness.ioi_cv * 100:.1f}%)"
+            if evenness.ioi_pause_count > 0
+            else ""
+        )
         obs.append(
-            f"Timing unevenness: IOI CV {evenness.ioi_cv * 100:.1f}% overall "
-            f"(worst window {evenness.worst_window_ioi_cv * 100:.1f}%, "
-            f"threshold {cfg.ioi_evenness_threshold_cv * 100:.1f}%)"
+            f"Timing unevenness: IOI CV {evenness.ioi_filtered_cv * 100:.1f}%{pause_note}, "
+            f"worst window {evenness.worst_window_filtered_ioi_cv * 100:.1f}% "
+            f"(threshold {cfg.ioi_evenness_threshold_cv * 100:.1f}%)"
         )
 
     if balance.lh_minus_rh is not None and abs(balance.lh_minus_rh) >= cfg.imbalance_threshold_diff:

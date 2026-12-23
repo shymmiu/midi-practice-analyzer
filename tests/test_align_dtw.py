@@ -257,3 +257,81 @@ def test_cli_bars_slice(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert payload["score_alignment"]["matched_count"] == 8
     assert payload["score_alignment"]["aligned_measure_range"] == [2, 3]
 
+
+def test_rolled_shifted_block_chord_surrounded_by_pauses_rescued(tmp_path: Path) -> None:
+    """Regression test: 8-note block chord shifted/rolled amidst pauses should not double-count."""
+    chord = [46, 50, 53, 58, 65, 68, 70, 74]  # Bb2, D3, F3, Bb3, F4, G#4, Bb4, D5
+    ref_notes: list[tuple[int, int, int, int]] = []
+    # Bar 1: running notes (0..2000 ticks at 500 TPB / 120 BPM = 0..2s)
+    for i, p in enumerate([60, 62, 64, 65]):
+        ref_notes.append((p, 76, i * 500, 420))
+    # Bar 2: 1s pause, then 8-note block chord at tick 3000 (3.0s) held 1.5s
+    for p in chord:
+        ref_notes.append((p, 78, 3000, 1500))
+    # Bar 4: running notes resuming at tick 6000 (6.0s)
+    for i, p in enumerate([67, 65, 64, 62]):
+        ref_notes.append((p, 76, 6000 + i * 500, 420))
+
+    # Performance: identical bar 1, then pause +450ms longer, chord rolled over 70ms, then bar 4.
+    perf_notes: list[tuple[int, int, int, int]] = []
+    for i, p in enumerate([60, 62, 64, 65]):
+        perf_notes.append((p, 76, i * 500, 420))
+    for idx, p in enumerate(chord):
+        perf_notes.append((p, 78, 3450 + idx * 10, 1400))
+    for i, p in enumerate([67, 65, 64, 62]):
+        perf_notes.append((p, 76, 6000 + i * 500, 420))
+
+    ref_path = _write_single_track(tmp_path / "chord_ref.mid", ref_notes)
+    perf_path = _write_single_track(tmp_path / "chord_perf.mid", perf_notes)
+
+    score = load_reference_score(ref_path)
+    alignment = align_to_score(parse_midi(perf_path), score, excerpt=False)
+
+    assert alignment.matched_count == len(ref_notes)
+    assert alignment.missed_count == 0
+    assert alignment.extra_count == 0
+    assert alignment.wrong_count == 0
+
+
+def test_cumulative_drift_does_not_punish_spotless_bar(tmp_path: Path) -> None:
+    """Spotless bar shifted globally by +1.5s should score far lower than an internally uneven bar."""
+    # 4 bars of 4/4 (16 quarter notes at 120 BPM; 500 ticks = 0.5 s).
+    pitches = [
+        60, 62, 64, 65,  # m.1
+        67, 65, 64, 62,  # m.2 (will hold an expressive pause at end of m.2)
+        60, 64, 67, 72,  # m.3 (spotless internally, but shifted +1.5s globally!)
+        71, 69, 67, 60,  # m.4 (shifted +1.5s AND genuinely uneven internally!)
+    ]
+    ref_notes = [(p, 76, i * 500, 420) for i, p in enumerate(pitches)]
+
+    perf_notes: list[tuple[int, int, int, int]] = []
+    for i in range(8):  # m.1 and m.2 on time
+        perf_notes.append((pitches[i], 76, i * 500, 420))
+    # +1500 ms global shift starting at m.3 (tick 4000 -> 5500)
+    shift = 1500
+    for i in range(8, 12):  # m.3 spotless
+        perf_notes.append((pitches[i], 76, i * 500 + shift, 420))
+    # m.4 with genuine internal rhythmic unevenness (+120ms, -100ms, +130ms, -90ms)
+    jitters = [0, 120, -100, 130]
+    for k, i in enumerate(range(12, 16)):
+        perf_notes.append((pitches[i], 76, i * 500 + shift + jitters[k], 380))
+
+    ref_path = _write_single_track(tmp_path / "drift_ref.mid", ref_notes)
+    perf_path = _write_single_track(tmp_path / "drift_perf.mid", perf_notes)
+
+    score = load_reference_score(ref_path)
+    report = analyze_midi(parse_midi(perf_path), AnalysisConfig(target_bpm=120.0), score=score, excerpt=False)
+    assert report.score_alignment is not None
+    by_m = {b.measure: b for b in report.score_alignment.bar_stats}
+
+    bar3 = by_m[3]
+    bar4 = by_m[4]
+    assert bar3.wrong_count == 0 and bar3.missed_count == 0 and bar3.extra_count == 0
+    assert bar3.mean_global_drift_ms is not None and abs(bar3.mean_global_drift_ms) > 500.0
+    assert bar3.mean_abs_timing_ms is not None and bar3.mean_abs_timing_ms < 10.0
+    assert bar3.problem_score < 1.0
+
+    assert bar4.mean_abs_timing_ms is not None and bar4.mean_abs_timing_ms > 50.0
+    assert bar4.problem_score > bar3.problem_score + 1.5
+
+

@@ -178,9 +178,14 @@ def _render_score_aligned_piano_roll(
                 fill, stroke, tag = "#38bdf8", "#bae6fd", "early"
             else:
                 fill, stroke, tag = "#fbbf24", "#fde68a", "late"
+            drift_str = (
+                f" · global drift {a.global_drift_ms:+.0f} ms"
+                if a.global_drift_ms is not None
+                else ""
+            )
             tip = (
                 f"Matched ({tag}) · {pitch_name(a.score_pitch)} · m.{a.measure} b.{a.beat:.2f} · "
-                f"vel {a.perf_velocity} · offset {off_ms:+.0f} ms"
+                f"vel {a.perf_velocity} · local offset {off_ms:+.0f} ms{drift_str}"
             )
             parts.append(
                 f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="2" '
@@ -508,6 +513,7 @@ def _render_bar_heatmap_and_table(bars: list[BarStats]) -> str:
             f'<td class="num {"c-extra" if b.extra_count else ""}">{b.extra_count}</td>'
             f'<td class="num">{bpm_cell}</td>'
             f'<td class="num">{_fmt_opt(b.mean_abs_timing_ms, ".0f", " ms")}</td>'
+            f'<td class="num muted">{_fmt_opt(b.mean_global_drift_ms, "+.0f", " ms")}</td>'
             f'<td class="num">{_fmt_opt(b.velocity_std, ".1f")}</td>'
             f'<td class="num"><strong>{b.problem_score:.2f}</strong></td>'
             f'<td>{reason_html}</td>'
@@ -524,8 +530,8 @@ def _render_bar_heatmap_and_table(bars: list[BarStats]) -> str:
             <tr>
               <th>Bar</th><th class="num">Hit</th><th class="num">Wrong</th>
               <th class="num">Missed</th><th class="num">Extra</th>
-              <th class="num">Bar BPM</th><th class="num">Mean |Offset|</th>
-              <th class="num">Vel Std</th><th class="num">Score</th><th>Details</th>
+              <th class="num">Bar BPM</th><th class="num">Local |Offset|</th>
+              <th class="num">Global Drift</th><th class="num">Vel Std</th><th class="num">Score</th><th>Details</th>
             </tr>
           </thead>
           <tbody>{''.join(rows)}</tbody>
@@ -567,10 +573,21 @@ def render_html_report(
         f"{report.tempo.median_bpm:.1f} BPM",
         f"Range {report.tempo.min_bpm:.1f}–{report.tempo.max_bpm:.1f} · rush {report.tempo.max_rush_pct:+.1f}% / drag {report.tempo.max_drag_pct:+.1f}%",
     ))
+    e = report.evenness
+    ev_main = (
+        f"{e.ioi_filtered_cv * 100:.1f}% IOI CV"
+        if e.ioi_pause_count > 0
+        else f"{e.ioi_cv * 100:.1f}% IOI CV"
+    )
+    ev_pause = (
+        f" (raw {e.ioi_cv * 100:.1f}%, {e.ioi_pause_count} pauses)"
+        if e.ioi_pause_count > 0
+        else ""
+    )
     kpis.append((
         "Evenness",
-        f"{report.evenness.ioi_cv * 100:.1f}% IOI CV",
-        f"Vel mean {report.evenness.velocity_mean:.1f} ± {report.evenness.velocity_std:.1f}",
+        ev_main,
+        f"Med {e.ioi_median_s * 1000:.0f} ms (IQR {e.ioi_iqr_s * 1000:.0f} ms){ev_pause} · vel {e.velocity_mean:.1f} ± {e.velocity_std:.1f}",
     ))
     b = report.balance
     bal_main = _fmt_opt(b.lh_minus_rh, "+.1f", " vel") if b.lh_minus_rh is not None else "n/a"

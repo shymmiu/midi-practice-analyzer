@@ -124,3 +124,39 @@ def test_cli_text_and_json_output(fixture_dir: Path, capsys: pytest.CaptureFixtu
     payload = json.loads(capsys.readouterr().out)
     assert payload["balance"]["lh_minus_rh"] == pytest.approx(25.0, abs=0.1)
     assert payload["note_count"] == 32
+
+
+def test_ioi_evenness_robust_to_inter_phrase_pauses(tmp_path: Path) -> None:
+    import mido
+
+    mid = mido.MidiFile(ticks_per_beat=500)
+    trk = mido.MidiTrack()
+    trk.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    # Three steady 8-note phrases (125 ms IOIs) separated by two 1500 ms pauses.
+    events: list[tuple[int, mido.BaseMessage]] = []
+    t = 0
+    for phrase in range(3):
+        for i in range(8):
+            events.append((t, mido.Message("note_on", note=60 + (i % 5), velocity=75)))
+            events.append((t + 90, mido.Message("note_off", note=60 + (i % 5), velocity=0)))
+            t += 125
+        if phrase < 2:
+            t += 1375  # total gap between phrases = 1500 ms (12x median IOI)
+    events.sort(key=lambda item: (item[0], 0 if item[1].type == "note_off" else 1))
+    last = 0
+    for tick, msg in events:
+        trk.append(msg.copy(time=tick - last))
+        last = tick
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    midi_path = tmp_path / "phrases.mid"
+    mid.save(str(midi_path))
+
+    report = analyze_midi(parse_midi(midi_path), AnalysisConfig(subdivision=4.0))
+    assert report.evenness.ioi_median_s == pytest.approx(0.125, abs=0.002)
+    assert report.evenness.ioi_iqr_s == pytest.approx(0.0, abs=0.002)
+    assert report.evenness.ioi_pause_count == 2
+    assert report.evenness.ioi_cv > 0.80  # raw CV inflated by pauses
+    assert report.evenness.ioi_filtered_cv < 0.02  # pause-filtered CV is steady
+    assert not any("Timing unevenness" in obs for obs in report.observations)
+

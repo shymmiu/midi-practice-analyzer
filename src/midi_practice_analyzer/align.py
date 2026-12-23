@@ -198,6 +198,10 @@ class DTWConfig:
     sustain_weight: float = 0.8
     match_window_s: float = 0.25
     wrong_note_window_s: float = 0.16
+    chord_rescue_window_s: float = 1.25
+    single_rescue_window_s: float = 0.55
+    chord_group_tol_s: float = 0.06
+    perf_chord_group_tol_s: float = 0.12
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +217,8 @@ class AlignedNote:
     score_onset_s: float | None
     perf_onset_s: float | None
     perf_velocity: int | None
-    timing_offset_ms: float | None  # positive = late, negative = early
+    timing_offset_ms: float | None  # local bar-internal offset (+ late, - early)
+    global_drift_ms: float | None = None  # cumulative drift vs global linear pace
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,7 +234,7 @@ class ScoreAlignment:
     missed_count: int
     accuracy_pct: float
     tempo_ratio: float  # performed duration / reference duration (e.g. 0.87 = 15% faster)
-    mean_abs_timing_ms: float
+    mean_abs_timing_ms: float  # mean |local bar-internal timing offset|
     aligned_notes: list[AlignedNote]
     measure_bounds_s: list[tuple[int, float, float]]
     warp_path: list[tuple[float, float]] = field(default_factory=list)  # (ref_s, perf_s)
@@ -237,6 +242,7 @@ class ScoreAlignment:
     is_excerpt: bool = False
     total_score_measures: int = 0
     aligned_measure_range: tuple[int, int] = (0, 0)
+    mean_abs_global_drift_ms: float = 0.0
 
 
 def _infer_track_hands(
@@ -913,6 +919,126 @@ def align_to_score(
         matched_ref[ri] = pi
         matched_perf[pi] = ri
 
+    # Stage 1b: Anchor-bounded exact-pitch rescue for shifted/rolled block chords
+    # (and pause-adjacent notes) that sit cleanly between matched neighbours.
+    def _anchor_perf_bounds(ref_onset_s: float) -> tuple[float, float]:
+        lo = -np.inf
+        hi = np.inf
+        for m_ri, m_pi in matched_ref.items():
+            mr_s = active_score_notes[m_ri].onset_s
+            mp_s = parsed.notes[m_pi].onset_s
+            if mr_s < ref_onset_s - 0.05:
+                if mp_s > lo:
+                    lo = mp_s
+            elif mr_s > ref_onset_s + 0.05:
+                if mp_s < hi:
+                    hi = mp_s
+        return lo, hi
+
+    def _group_unmatched_by_onset(
+        indices: list[int],
+        get_onset,
+        tol_s: float,
+    ) -> list[list[int]]:
+        if not indices:
+            return []
+        ordered = sorted(indices, key=get_onset)
+        groups: list[list[int]] = [[ordered[0]]]
+        for idx in ordered[1:]:
+            if get_onset(idx) - get_onset(groups[-1][-1]) <= tol_s:
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+        return groups
+
+    unmatched_ref_idxs = [ri for ri in range(len(active_score_notes)) if ri not in matched_ref]
+    unmatched_perf_idxs = [pi for pi in range(len(parsed.notes)) if pi not in matched_perf]
+
+    ref_groups = _group_unmatched_by_onset(
+        unmatched_ref_idxs,
+        lambda ri: active_score_notes[ri].onset_s,
+        cfg.chord_group_tol_s,
+    )
+    perf_groups = _group_unmatched_by_onset(
+        unmatched_perf_idxs,
+        lambda pi: parsed.notes[pi].onset_s,
+        cfg.perf_chord_group_tol_s,
+    )
+
+    # First rescue matching block/rolled chords (2+ shared pitches within anchor bracket).
+    chord_pairs: list[tuple[int, float, int, int]] = []
+    for rgi, rg in enumerate(ref_groups):
+        if len(rg) < 2:
+            continue
+        r_onset = float(np.mean([active_score_notes[ri].onset_s for ri in rg]))
+        lo_p, hi_p = _anchor_perf_bounds(r_onset)
+        r_pitches: dict[int, int] = defaultdict(int)
+        for ri in rg:
+            r_pitches[active_score_notes[ri].pitch] += 1
+
+        for pgi, pg in enumerate(perf_groups):
+            if len(pg) < 2:
+                continue
+            p_min_s = parsed.notes[pg[0]].onset_s
+            p_max_s = parsed.notes[pg[-1]].onset_s
+            if p_max_s < lo_p - 0.12 or p_min_s > hi_p + 0.12:
+                continue
+            p_est_ref = float(np.mean([perf_est_ref_s[pi] for pi in pg]))
+            time_err = abs(p_est_ref - r_onset)
+            if time_err > cfg.chord_rescue_window_s:
+                continue
+            p_pitches: dict[int, int] = defaultdict(int)
+            for pi in pg:
+                p_pitches[parsed.notes[pi].pitch] += 1
+            shared = sum(min(cnt, p_pitches.get(pt, 0)) for pt, cnt in r_pitches.items())
+            if shared >= 2:
+                chord_pairs.append((-shared, time_err, rgi, pgi))
+
+    chord_pairs.sort(key=lambda item: (item[0], item[1]))
+    used_rg: set[int] = set()
+    used_pg: set[int] = set()
+    for _neg_shared, _err, rgi, pgi in chord_pairs:
+        if rgi in used_rg or pgi in used_pg:
+            continue
+        used_rg.add(rgi)
+        used_pg.add(pgi)
+        rg = ref_groups[rgi]
+        pg = perf_groups[pgi]
+        # Pair identical pitches 1-to-1 inside the matched chord pair.
+        perf_by_pitch: dict[int, list[int]] = defaultdict(list)
+        for pi in pg:
+            if pi not in matched_perf:
+                perf_by_pitch[parsed.notes[pi].pitch].append(pi)
+        for ri in rg:
+            if ri in matched_ref:
+                continue
+            cands = perf_by_pitch.get(active_score_notes[ri].pitch)
+            if cands:
+                pi = cands.pop(0)
+                matched_ref[ri] = pi
+                matched_perf[pi] = ri
+
+    # Bounded single-note exact-pitch rescue inside strict anchor bracket and same measure.
+    single_rescue: list[tuple[float, int, int]] = []
+    for ri, r in enumerate(active_score_notes):
+        if ri in matched_ref:
+            continue
+        lo_p, hi_p = _anchor_perf_bounds(r.onset_s)
+        for pi, p in enumerate(parsed.notes):
+            if pi in matched_perf or r.pitch != p.pitch:
+                continue
+            if p.onset_s < lo_p - 0.05 or p.onset_s > hi_p + 0.05:
+                continue
+            err = abs(perf_est_ref_s[pi] - r.onset_s)
+            if err <= cfg.single_rescue_window_s:
+                single_rescue.append((err, ri, pi))
+    single_rescue.sort(key=lambda item: item[0])
+    for _err, ri, pi in single_rescue:
+        if ri in matched_ref or pi in matched_perf:
+            continue
+        matched_ref[ri] = pi
+        matched_perf[pi] = ri
+
     # Stage 2: Wrong-pitch matching among leftover notes within wrong_note_window_s.
     wrong_candidates: list[tuple[float, int, int, int]] = []
     for ri, r in enumerate(active_score_notes):
@@ -934,8 +1060,7 @@ def align_to_score(
         wrong_ref[ri] = pi
         wrong_perf[pi] = ri
 
-    # Anchor linear expected performance time using the median offset of matched notes
-    # so timing_offset_ms surfaces real rushes/drags relative to the take's overall pace.
+    # Global linear anchor (informational cumulative drift across the take).
     if matched_ref:
         offsets = [
             parsed.notes[pi].onset_s - active_score_notes[ri].onset_s * tempo_ratio
@@ -945,20 +1070,63 @@ def align_to_score(
     else:
         anchor_shift_s = 0.0
 
+    # Per-bar local linear model (local slope + median anchor) so cumulative drift
+    # from an earlier pause or rubato never punishes spotless downstream bars.
+    matched_by_measure: dict[int, list[tuple[float, float]]] = defaultdict(list)
+    for ri, pi in matched_ref.items():
+        r = active_score_notes[ri]
+        p = parsed.notes[pi]
+        matched_by_measure[r.measure].append((r.onset_s, p.onset_s))
+
+    bar_local_model: dict[int, tuple[float, float]] = {}  # measure -> (slope, intercept)
+    for m_num, pairs in matched_by_measure.items():
+        # Group simultaneous score onsets by median performed time for robust slope.
+        by_r: dict[int, list[float]] = defaultdict(list)
+        for rs, ps in pairs:
+            by_r[int(round(rs * 1000.0))].append(ps)
+        distinct_r = np.array(sorted(by_r.keys()), dtype=float) / 1000.0
+        distinct_p = np.array([float(np.median(by_r[k])) for k in sorted(by_r.keys())], dtype=float)
+
+        if distinct_r.size >= 3 and (distinct_r[-1] - distinct_r[0]) > 0.05:
+            # Robust pairwise (Theil-Sen) median slope across non-adjacent points.
+            slopes: list[float] = []
+            for idx_a in range(distinct_r.size):
+                for idx_b in range(idx_a + 1, distinct_r.size):
+                    dr = distinct_r[idx_b] - distinct_r[idx_a]
+                    if dr > 0.04:
+                        slopes.append((distinct_p[idx_b] - distinct_p[idx_a]) / dr)
+            if slopes:
+                bar_slope = float(np.clip(np.median(slopes), 0.25, 4.0))
+            else:
+                bar_slope = tempo_ratio
+        elif distinct_r.size == 2 and (distinct_r[1] - distinct_r[0]) > 0.05:
+            bar_slope = float(np.clip((distinct_p[1] - distinct_p[0]) / (distinct_r[1] - distinct_r[0]), 0.25, 4.0))
+        else:
+            bar_slope = tempo_ratio
+
+        bar_intercept = float(np.median([ps - bar_slope * rs for rs, ps in pairs]))
+        bar_local_model[m_num] = (bar_slope, bar_intercept)
+
     # Helper for projecting extra notes onto nearest active score (measure, beat).
     def _nearest_score_pos(est_ref_s: float) -> tuple[int, float]:
         best_r = min(active_score_notes, key=lambda rn: abs(rn.onset_s - est_ref_s))
         return best_r.measure, best_r.beat
 
     aligned: list[AlignedNote] = []
-    abs_timings: list[float] = []
+    abs_local_timings: list[float] = []
+    abs_global_drifts: list[float] = []
 
     for ri, r in enumerate(active_score_notes):
         if ri in matched_ref:
             p = parsed.notes[matched_ref[ri]]
-            expected_s = r.onset_s * tempo_ratio + anchor_shift_s
-            offset_ms = (p.onset_s - expected_s) * 1000.0
-            abs_timings.append(abs(offset_ms))
+            global_expected_s = r.onset_s * tempo_ratio + anchor_shift_s
+            global_drift_ms = (p.onset_s - global_expected_s) * 1000.0
+            bar_slope, bar_intercept = bar_local_model.get(r.measure, (tempo_ratio, anchor_shift_s))
+            local_expected_s = r.onset_s * bar_slope + bar_intercept
+            local_offset_ms = (p.onset_s - local_expected_s) * 1000.0
+
+            abs_local_timings.append(abs(local_offset_ms))
+            abs_global_drifts.append(abs(global_drift_ms))
             aligned.append(
                 AlignedNote(
                     status="matched",
@@ -970,13 +1138,17 @@ def align_to_score(
                     score_onset_s=r.onset_s,
                     perf_onset_s=p.onset_s,
                     perf_velocity=p.velocity,
-                    timing_offset_ms=offset_ms,
+                    timing_offset_ms=local_offset_ms,
+                    global_drift_ms=global_drift_ms,
                 )
             )
         elif ri in wrong_ref:
             p = parsed.notes[wrong_ref[ri]]
-            expected_s = r.onset_s * tempo_ratio + anchor_shift_s
-            offset_ms = (p.onset_s - expected_s) * 1000.0
+            global_expected_s = r.onset_s * tempo_ratio + anchor_shift_s
+            global_drift_ms = (p.onset_s - global_expected_s) * 1000.0
+            bar_slope, bar_intercept = bar_local_model.get(r.measure, (tempo_ratio, anchor_shift_s))
+            local_expected_s = r.onset_s * bar_slope + bar_intercept
+            local_offset_ms = (p.onset_s - local_expected_s) * 1000.0
             aligned.append(
                 AlignedNote(
                     status="wrong",
@@ -988,7 +1160,8 @@ def align_to_score(
                     score_onset_s=r.onset_s,
                     perf_onset_s=p.onset_s,
                     perf_velocity=p.velocity,
-                    timing_offset_ms=offset_ms,
+                    timing_offset_ms=local_offset_ms,
+                    global_drift_ms=global_drift_ms,
                 )
             )
         else:
@@ -1004,6 +1177,7 @@ def align_to_score(
                     perf_onset_s=None,
                     perf_velocity=None,
                     timing_offset_ms=None,
+                    global_drift_ms=None,
                 )
             )
 
@@ -1024,6 +1198,7 @@ def align_to_score(
                 perf_onset_s=p.onset_s,
                 perf_velocity=p.velocity,
                 timing_offset_ms=None,
+                global_drift_ms=None,
             )
         )
 
@@ -1043,7 +1218,8 @@ def align_to_score(
     accuracy_pct = (
         (matched_count / len(active_score_notes)) * 100.0 if active_score_notes else 100.0
     )
-    mean_abs_timing_ms = float(np.mean(abs_timings)) if abs_timings else 0.0
+    mean_abs_timing_ms = float(np.mean(abs_local_timings)) if abs_local_timings else 0.0
+    mean_abs_global_drift_ms = float(np.mean(abs_global_drifts)) if abs_global_drifts else 0.0
 
     warp_path = [(float(rk), float(rv)) for rk, rv in zip(r_keys, r_vals)]
     measure_range = (
@@ -1068,5 +1244,6 @@ def align_to_score(
         is_excerpt=use_excerpt,
         total_score_measures=total_measures,
         aligned_measure_range=measure_range,
+        mean_abs_global_drift_ms=mean_abs_global_drift_ms,
     )
 
