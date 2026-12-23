@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
+from datetime import datetime, timezone
 import json
-import sys
 from pathlib import Path
+import sys
 
-from .align import load_reference_score, slice_reference_score
+from .align import ReferenceScore, load_reference_score, slice_reference_score
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi
 from .parser import parse_midi
+from .record import list_midi_inputs, record_live_take
 from .report import write_html_report
+from .store import PracticeStore, TakeComparison, TakeRecord
 
 
-def _fmt_opt(value: float | None, fmt: str = ".1f") -> str:
-    return "n/a" if value is None else format(value, fmt)
+def _fmt_opt(value: float | None, fmt: str = ".1f", suffix: str = "") -> str:
+    return "n/a" if value is None else f"{format(value, fmt)}{suffix}"
 
 
 def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
@@ -137,6 +141,132 @@ def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:
     return "\n".join(lines)
 
 
+def format_history(takes: list[TakeRecord]) -> str:
+    """Format a list of logged takes as a readable terminal table."""
+    if not takes:
+        return "No takes logged yet."
+    lines = [
+        f"{'ID':>4s}  {'Timestamp':<19s}  {'Piece':<16s}  {'Acc%':>6s}  "
+        f"{'BPM':>5s}  {'IOI CV':>6s}  {'LH-RH':>6s}  {'Take'}",
+        "-" * 86,
+    ]
+    for t in takes:
+        ts = t.recorded_at.replace("T", " ")[:19]
+        acc = _fmt_opt(t.accuracy_pct, ".1f", "%")
+        bal = _fmt_opt(t.lh_minus_rh, "+.1f")
+        fname = Path(t.midi_path).name if t.midi_path else "<memory>"
+        note_sfx = f"  [{t.note}]" if t.note else ""
+        lines.append(
+            f"{t.id:>4d}  {ts:<19s}  {t.piece_id[:16]:<16s}  {acc:>6s}  "
+            f"{t.median_bpm:5.1f}  {t.ioi_cv * 100:5.1f}%  {bal:>6s}  {fname}{note_sfx}"
+        )
+    return "\n".join(lines)
+
+
+def format_comparison(comp: TakeComparison) -> str:
+    """Format a take-over-take comparison with per-bar improvements/regressions."""
+    a, b = comp.take_a, comp.take_b
+    lines = [
+        f"Practice Comparison — Take #{a.id} -> Take #{b.id} ({b.piece_id})",
+        "=" * 64,
+        f"  Take #{a.id}: {Path(a.midi_path).name if a.midi_path else '<take>'} ({a.recorded_at[:19]})",
+        f"  Take #{b.id}: {Path(b.midi_path).name if b.midi_path else '<take>'} ({b.recorded_at[:19]})",
+        "",
+        "Summary Deltas (B vs A)",
+        f"  Accuracy:     {_fmt_opt(a.accuracy_pct, '.1f', '%')} -> {_fmt_opt(b.accuracy_pct, '.1f', '%')} "
+        f"({_fmt_opt(comp.accuracy_delta_pct, '+.1f', ' pp')})",
+        f"  Median BPM:   {a.median_bpm:.1f} -> {b.median_bpm:.1f} ({comp.median_bpm_delta:+.1f} BPM)",
+        f"  IOI CV:       {a.ioi_cv * 100:.1f}% -> {b.ioi_cv * 100:.1f}% ({comp.ioi_cv_delta * 100:+.1f} pp)",
+        f"  Velocity std: {a.velocity_std:.1f} -> {b.velocity_std:.1f} ({comp.velocity_std_delta:+.1f})",
+        f"  LH - RH vel:  {_fmt_opt(a.lh_minus_rh, '+.1f')} -> {_fmt_opt(b.lh_minus_rh, '+.1f')} "
+        f"({_fmt_opt(comp.lh_minus_rh_delta, '+.1f')})",
+        f"  Sloppy/Bleed: {a.sloppy_chords}/{a.pedal_bleeds} -> {b.sloppy_chords}/{b.pedal_bleeds}",
+    ]
+
+    if comp.bar_diffs:
+        lines.append("")
+        lines.append(
+            f"Per-Bar Progress (improved: {len(comp.improved_bars)}, regressed: {len(comp.regressed_bars)})"
+        )
+        for bd in comp.bar_diffs:
+            if bd.status in ("only_a", "only_b"):
+                continue
+            sa = _fmt_opt(bd.score_a, ".1f")
+            sb = _fmt_opt(bd.score_b, ".1f")
+            sd = _fmt_opt(bd.score_delta, "+.1f")
+            tag = {"improved": "IMPROVED", "regressed": "REGRESSED", "unchanged": "steady"}[bd.status]
+            lines.append(
+                f"  m.{bd.measure:<3d}  score {sa:>5s} -> {sb:>5s} ({sd:>6s})  [{tag:<9s}]  "
+                f"err {bd.errors_a}->{bd.errors_b}"
+            )
+
+    return "\n".join(lines)
+
+
+def _add_analysis_flags(cmd: argparse.ArgumentParser) -> None:
+    cmd.add_argument(
+        "--target-bpm",
+        type=float,
+        default=None,
+        help="Optional target BPM baseline (defaults to take median).",
+    )
+    cmd.add_argument(
+        "--subdivision",
+        type=float,
+        default=1.0,
+        help="Expected onset clusters per beat (1=quarter, 2=eighth, 4=sixteenth, 8=32nd).",
+    )
+    cmd.add_argument(
+        "--split-pitch",
+        type=int,
+        default=60,
+        help="MIDI pitch splitting LH (< split) and RH (>= split). Default: 60 (C4).",
+    )
+    cmd.add_argument(
+        "--onset-tolerance-ms",
+        type=float,
+        default=40.0,
+        help="Max gap in ms between consecutive notes in an onset cluster. Default: 40.",
+    )
+    cmd.add_argument(
+        "--wide-roll-ms",
+        type=float,
+        default=100.0,
+        help="Chord spread above which a chord is treated as a wide roll. Default: 100.",
+    )
+    cmd.add_argument(
+        "--reference",
+        default=None,
+        help="Optional reference .mid score for Phase 2 DTW alignment and problem-bar ranking.",
+    )
+    cmd.add_argument(
+        "--bars",
+        default=None,
+        help="Optional measure slice of --reference (e.g. '1-6' or '11-15').",
+    )
+    cmd.add_argument(
+        "--full-score",
+        action="store_true",
+        help="Force full-score DTW instead of auto-detecting practice excerpts.",
+    )
+    cmd.add_argument(
+        "--top-bars",
+        type=int,
+        default=5,
+        help="Number of top problem bars to show when --reference is given. Default: 5.",
+    )
+    cmd.add_argument(
+        "--html",
+        default=None,
+        help="Write a self-contained HTML/SVG visual report to this file path.",
+    )
+    cmd.add_argument(
+        "--json",
+        action="store_true",
+        help="Output the result as JSON.",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="midi-analyze",
@@ -144,113 +274,173 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    analyze_cmd = sub.add_parser("analyze", help="Analyze a recorded .mid take (score-free).")
+    analyze_cmd = sub.add_parser("analyze", help="Analyze a recorded .mid take.")
     analyze_cmd.add_argument("midi_file", help="Path to the .mid file to analyze.")
-    analyze_cmd.add_argument(
-        "--target-bpm",
-        type=float,
-        default=None,
-        help="Optional target BPM baseline (defaults to take median).",
-    )
-    analyze_cmd.add_argument(
-        "--subdivision",
-        type=float,
-        default=1.0,
-        help="Expected onset clusters per beat (1=quarter, 2=eighth, 4=sixteenth).",
-    )
-    analyze_cmd.add_argument(
-        "--split-pitch",
-        type=int,
-        default=60,
-        help="MIDI pitch splitting LH (< split) and RH (>= split). Default: 60 (C4).",
-    )
-    analyze_cmd.add_argument(
-        "--onset-tolerance-ms",
-        type=float,
-        default=40.0,
-        help="Max gap in ms between consecutive notes in an onset cluster. Default: 40.",
-    )
-    analyze_cmd.add_argument(
-        "--wide-roll-ms",
-        type=float,
-        default=100.0,
-        help="Chord spread above which a chord is treated as a wide roll. Default: 100.",
-    )
-    analyze_cmd.add_argument(
-        "--reference",
-        default=None,
-        help="Optional reference .mid score for Phase 2 DTW alignment and problem-bar ranking.",
-    )
-    analyze_cmd.add_argument(
-        "--bars",
-        default=None,
-        help="Optional measure slice of --reference (e.g. '1-6' or '11-15').",
-    )
-    analyze_cmd.add_argument(
-        "--full-score",
-        action="store_true",
-        help="Force full-score DTW instead of auto-detecting practice excerpts.",
-    )
-    analyze_cmd.add_argument(
-        "--top-bars",
-        type=int,
-        default=5,
-        help="Number of top problem bars to show when --reference is given. Default: 5.",
-    )
-    analyze_cmd.add_argument(
-        "--html",
-        default=None,
-        help="Write a self-contained HTML/SVG visual report to this file path.",
-    )
-    analyze_cmd.add_argument(
-        "--json",
-        action="store_true",
-        help="Output the full analysis report as JSON.",
-    )
+    _add_analysis_flags(analyze_cmd)
+
+    log_cmd = sub.add_parser("log", help="Analyze a take and record it in the SQLite practice log.")
+    log_cmd.add_argument("midi_file", help="Path to the .mid file to analyze and log.")
+    log_cmd.add_argument("--piece", required=True, help="Piece identifier (e.g. 'bwv-866').")
+    log_cmd.add_argument("--note", default=None, help="Optional session note.")
+    log_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
+    _add_analysis_flags(log_cmd)
+
+    hist_cmd = sub.add_parser("history", help="Show logged practice takes.")
+    hist_cmd.add_argument("--piece", default=None, help="Filter by piece identifier.")
+    hist_cmd.add_argument("--limit", type=int, default=20, help="Max takes to list. Default: 20.")
+    hist_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
+    hist_cmd.add_argument("--json", action="store_true", help="Output as JSON.")
+
+    cmp_cmd = sub.add_parser("compare", help="Compare two logged takes side by side.")
+    cmp_cmd.add_argument("take_a", type=int, help="Baseline take ID.")
+    cmp_cmd.add_argument("take_b", type=int, help="Newer take ID to compare against take_a.")
+    cmp_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
+    cmp_cmd.add_argument("--json", action="store_true", help="Output as JSON.")
+
+    rec_cmd = sub.add_parser("record", help="Record a live USB-MIDI take (requires python-rtmidi).")
+    rec_cmd.add_argument("--piece", default="practice", help="Piece identifier for filename/logging.")
+    rec_cmd.add_argument("--out", default=None, help="Output .mid path (defaults to ./<piece>-<ts>.mid).")
+    rec_cmd.add_argument("--port", default=None, help="MIDI input port name substring (auto-detects UM-ONE).")
+    rec_cmd.add_argument("--list-ports", action="store_true", help="List available MIDI input ports and exit.")
+    rec_cmd.add_argument("--max-seconds", type=float, default=None, help="Optional max recording duration.")
+    rec_cmd.add_argument("--idle-stop", type=float, default=None, help="Auto-stop after N seconds of silence.")
+    rec_cmd.add_argument("--log", action="store_true", help="Also log the recorded take in SQLite.")
+    rec_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
+    _add_analysis_flags(rec_cmd)
+
     return parser
+
+
+def _run_analysis(
+    midi_path: Path,
+    args: argparse.Namespace,
+) -> tuple[object, AnalysisReport, ReferenceScore | None]:
+    score: ReferenceScore | None = None
+    if args.reference is not None:
+        ref_path = Path(args.reference)
+        if not ref_path.exists():
+            raise FileNotFoundError(f"reference score not found: {ref_path}")
+        score = load_reference_score(ref_path)
+        if args.bars is not None:
+            parts = args.bars.split("-")
+            start_m = int(parts[0])
+            end_m = int(parts[1]) if len(parts) == 2 else start_m
+            score = slice_reference_score(score, start_m, end_m)
+
+    cfg = AnalysisConfig(
+        target_bpm=args.target_bpm,
+        subdivision=args.subdivision,
+        split_pitch=args.split_pitch,
+        onset_tolerance_ms=args.onset_tolerance_ms,
+        wide_roll_ms=args.wide_roll_ms,
+    )
+    parsed = parse_midi(midi_path)
+    excerpt_mode: bool | str = False if (args.full_score or args.bars) else "auto"
+    report = analyze_midi(parsed, config=cfg, score=score, excerpt=excerpt_mode)
+    return parsed, report, score
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "analyze":
+    if args.command in ("analyze", "log"):
         midi_path = Path(args.midi_file)
         if not midi_path.exists():
             print(f"error: file not found: {midi_path}", file=sys.stderr)
             return 2
 
-        score = None
-        if args.reference is not None:
-            ref_path = Path(args.reference)
-            if not ref_path.exists():
-                print(f"error: reference score not found: {ref_path}", file=sys.stderr)
-                return 2
-            score = load_reference_score(ref_path)
-            if args.bars is not None:
-                parts = args.bars.split("-")
-                try:
-                    start_m = int(parts[0])
-                    end_m = int(parts[1]) if len(parts) == 2 else start_m
-                    score = slice_reference_score(score, start_m, end_m)
-                except (ValueError, IndexError) as exc:
-                    print(f"error: invalid --bars '{args.bars}': {exc}", file=sys.stderr)
-                    return 2
+        try:
+            parsed, report, score = _run_analysis(midi_path, args)
+        except (FileNotFoundError, ValueError, IndexError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
 
-        cfg = AnalysisConfig(
-            target_bpm=args.target_bpm,
-            subdivision=args.subdivision,
-            split_pitch=args.split_pitch,
-            onset_tolerance_ms=args.onset_tolerance_ms,
-            wide_roll_ms=args.wide_roll_ms,
-        )
-        parsed = parse_midi(midi_path)
-        excerpt_mode: bool | str = False if (args.full_score or args.bars) else "auto"
-        report = analyze_midi(parsed, config=cfg, score=score, excerpt=excerpt_mode)
+        record: TakeRecord | None = None
+        if args.command == "log":
+            store = PracticeStore(args.db)
+            record = store.log_take(args.piece, report, note=args.note)
 
         if args.html:
             out_path = write_html_report(args.html, parsed, report, score=score)
             print(f"Wrote HTML report: {out_path}", file=sys.stderr if args.json else sys.stdout)
+
+        if args.json:
+            payload = report.to_dict()
+            if record is not None:
+                payload = {"take": asdict(record), "report": payload}
+            print(json.dumps(payload, indent=2))
+        else:
+            if record is not None:
+                print(f"Logged Take #{record.id} (piece={record.piece_id}) -> {PracticeStore(args.db).db_path}")
+                print()
+            print(format_report(report, top_bars=args.top_bars))
+        return 0
+
+    if args.command == "history":
+        store = PracticeStore(args.db)
+        takes = store.list_takes(piece_id=args.piece, limit=args.limit)
+        if args.json:
+            print(json.dumps([asdict(t) for t in takes], indent=2))
+        else:
+            print(format_history(takes))
+        return 0
+
+    if args.command == "compare":
+        store = PracticeStore(args.db)
+        try:
+            comp = store.compare_takes(args.take_a, args.take_b)
+        except KeyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(comp.to_dict(), indent=2))
+        else:
+            print(format_comparison(comp))
+        return 0
+
+    if args.command == "record":
+        if args.list_ports:
+            try:
+                ports = list_midi_inputs()
+            except RuntimeError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            for p in ports:
+                print(p)
+            return 0
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_mid = Path(args.out) if args.out else Path(f"{args.piece}-{ts}.mid")
+        try:
+            saved, n_ev, dur_s = record_live_take(
+                out_mid,
+                port_name=args.port,
+                max_duration_s=args.max_seconds,
+                idle_stop_s=args.idle_stop,
+            )
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        print(f"Saved {saved} ({n_ev} events, {dur_s:.2f}s)")
+        if n_ev == 0:
+            return 0
+
+        try:
+            parsed, report, score = _run_analysis(saved, args)
+        except (FileNotFoundError, ValueError, IndexError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        if args.log:
+            store = PracticeStore(args.db)
+            rec = store.log_take(args.piece, report)
+            print(f"Logged Take #{rec.id} (piece={rec.piece_id})")
+
+        if args.html:
+            out_path = write_html_report(args.html, parsed, report, score=score)
+            print(f"Wrote HTML report: {out_path}")
 
         if args.json:
             print(json.dumps(report.to_dict(), indent=2))

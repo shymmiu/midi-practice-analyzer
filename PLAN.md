@@ -131,8 +131,8 @@ midi-practice-analyzer/
   - Piano-roll overlay (reference vs. played notes, colour-coded early / late / wrong / missed).
   - BPM-by-bar curve with target band.
   - Per-bar problem heatmap (click/hover or readable bar table).
-- [ ] Implement `store.py`: SQLite practice history (`log`, `history`, `compare <take_a> <take_b>`) tracking whether flagged bars actually improved across sessions.
-- [ ] Optional `--live` capture command (`record --piece ...`) using `mido` + `python-rtmidi` with monotonic timestamps (requires USB-MIDI hardware).
+- [x] Implement `store.py`: SQLite practice history (`log`, `history`, `compare <take_a> <take_b>`) tracking whether flagged bars actually improved across sessions.
+- [x] Optional `--live` capture command (`record --piece ...`) using `mido` + `python-rtmidi` with monotonic timestamps (requires USB-MIDI hardware).
 
 ### Phase 4 — GitHub Polish & Optional Extensions
 - [ ] Add GitHub Actions CI running `pytest` on Python 3.11+ (synthetic fixtures only, zero hardware).
