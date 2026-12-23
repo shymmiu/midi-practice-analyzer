@@ -138,7 +138,7 @@ midi-practice-analyzer/
 - [x] Add GitHub Actions CI running `pytest` on Python 3.11+ (synthetic fixtures only, zero hardware).
 - [x] Write a sharp `README.md` with a real piano-roll diff screenshot/SVG, quickstart CLI examples, architecture overview, and honest limitations.
 - [x] Scrub any local/personal paths and prepare release metadata.
-- [ ] Optional follow-ups: MusicXML score input (`music21`), acoustic audio-to-MIDI prototype (only if practising on an acoustic piano without MIDI output).
+- [x] Optional follow-ups: MusicXML score input (zero-dep stdlib `.xml`/`.musicxml`/`.mxl` loader in `musicxml.py`), acoustic audio-to-MIDI prototype (zero-dep NumPy DSP + optional `basic-pitch` backend in `audio.py` + `transcribe` CLI).
 
 ---
 

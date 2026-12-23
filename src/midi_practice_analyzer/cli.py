@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 from .align import ReferenceScore, load_reference_score, slice_reference_score
+from .audio import transcribe_wav_to_midi
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi
 from .parser import parse_midi
 from .record import list_midi_inputs, record_live_take
@@ -314,6 +315,29 @@ def build_parser() -> argparse.ArgumentParser:
     rec_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
     _add_analysis_flags(rec_cmd)
 
+    tr_cmd = sub.add_parser(
+        "transcribe",
+        help="Transcribe an acoustic piano .wav recording to .mid (prototype).",
+    )
+    tr_cmd.add_argument("audio_file", help="Path to an acoustic piano .wav file.")
+    tr_cmd.add_argument(
+        "--out",
+        default=None,
+        help="Output .mid path (defaults to <audio_stem>.mid alongside input).",
+    )
+    tr_cmd.add_argument(
+        "--backend",
+        choices=("auto", "dsp", "basic-pitch"),
+        default="auto",
+        help="Transcription backend: built-in zero-dep 'dsp', optional 'basic-pitch', or 'auto'.",
+    )
+    tr_cmd.add_argument(
+        "--analyze",
+        action="store_true",
+        help="Run practice analysis immediately on the transcribed .mid.",
+    )
+    _add_analysis_flags(tr_cmd)
+
     return parser
 
 
@@ -451,6 +475,64 @@ def main(argv: list[str] | None = None) -> int:
         if args.json:
             print(json.dumps(report.to_dict(), indent=2))
         else:
+            print(format_report(report, top_bars=args.top_bars))
+        return 0
+
+    if args.command == "transcribe":
+        audio_path = Path(args.audio_file)
+        if not audio_path.exists():
+            print(f"error: audio file not found: {audio_path}", file=sys.stderr)
+            return 2
+
+        out_mid = Path(args.out) if args.out else audio_path.with_suffix(".mid")
+        try:
+            saved, notes, backend_used = transcribe_wav_to_midi(
+                audio_path, out_mid, backend=args.backend
+            )
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        if not args.analyze and not args.html and not args.reference:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "output_midi": str(saved),
+                            "backend": backend_used,
+                            "note_count": len(notes),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Transcribed {audio_path.name} -> {saved} ({len(notes)} notes, backend={backend_used})")
+            return 0
+
+        try:
+            parsed, report, score = _run_analysis(saved, args)
+        except (FileNotFoundError, ValueError, IndexError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        if args.html:
+            out_path = write_html_report(args.html, parsed, report, score=score)
+            print(f"Wrote HTML report: {out_path}", file=sys.stderr if args.json else sys.stdout)
+
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "output_midi": str(saved),
+                        "backend": backend_used,
+                        "report": report.to_dict(),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Transcribed {audio_path.name} -> {saved} ({len(notes)} notes, backend={backend_used})")
+            print()
             print(format_report(report, top_bars=args.top_bars))
         return 0
 

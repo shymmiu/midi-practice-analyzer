@@ -20,7 +20,8 @@ Designed to **measure honestly without policing musicality**: expressive *rubato
   - Hand balance (`LH` vs. `RH` mean velocity & ratio) with configurable split pitch.
   - Chord synchrony (onset spread in ms, distinguishing tight chords, sloppy chords, and wide rolls).
   - Sustain pedal (`CC 64`) tracking with separate `key_release_s` and `pedal_release_s` plus harmonic pedal-bleed detection.
-- **Score-aligned DTW (pass `--reference <score.mid>`):**
+- **Score-aligned DTW (pass `--reference <score.mid|score.musicxml|score.mxl>`):**
+  - Supports both `.mid` and zero-dependency MusicXML (`.xml`, `.musicxml`, `.mxl`) reference scores with exact engraved `(measure, beat)`, tied-note merging, and `<staff>` RH/LH attribution.
   - Constrained Sakoe-Chiba DTW over 12-bin pitch-chroma frames with automatic subsequence (excerpt) DTW and explicit `--bars START-END` slicing.
   - Anchor-bounded chord rescue so expressively rolled/shifted block chords surrounded by pauses are matched cleanly instead of double-counted as missed + extra.
   - Separates **local bar-internal timing error** (used in problem-bar scoring) from **cumulative global drift** (informational metadata).
@@ -28,7 +29,7 @@ Designed to **measure honestly without policing musicality**: expressive *rubato
   - Transparent, weighted **Top Problem Bars** ranking.
 - **Self-contained HTML/SVG visual report (`--html report.html`):** zero external plotting dependencies — inline SVG piano-roll diff overlay, BPM-by-bar curve, and per-bar problem heatmap.
 - **SQLite longitudinal practice log:** `log`, `history`, and `compare <take_a> <take_b>` to track whether problem bars actually improve across sessions.
-- **Optional live USB-MIDI capture & local tools:** `record` CLI command (`python-rtmidi`), plus standalone browser Web MIDI visualizer (`tools/live_visualizer.html`) and PipeWire/FluidSynth piano monitor (`tools/play_piano.py`).
+- **Optional live USB-MIDI capture & acoustic prototype:** `record` CLI command (`python-rtmidi`), `transcribe` acoustic `.wav`-to-`.mid` prototype (zero-dep NumPy DSP + optional `basic-pitch`), plus browser Web MIDI visualizer (`tools/live_visualizer.html`) and PipeWire/FluidSynth piano monitor (`tools/play_piano.py`).
 
 ---
 
@@ -147,6 +148,16 @@ python tools/serve_visualizer.py
 # Open http://127.0.0.1:8765/live_visualizer.html
 ```
 
+### 5. Acoustic audio-to-MIDI prototype (`.wav` → `.mid`)
+
+```bash
+# Built-in zero-dependency NumPy DSP transcriber (works offline on uncompressed .wav)
+midi-analyze transcribe recording.wav --analyze --reference score.musicxml --html report.html
+
+# Or with optional neural backend (`pip install -e ".[audio]"`)
+midi-analyze transcribe recording.wav --backend basic-pitch --analyze
+```
+
 ---
 
 ## Testing
@@ -162,8 +173,8 @@ pytest -v
 ## Honest Limitations
 
 - **Single-pass assumption for DTW:** Full-score and subsequence DTW expect a continuous forward pass. Skipping repeats or restarting mid-take will degrade alignment — slice with `--bars` or record separate passes.
-- **Solo-piano `.mid` references:** Multi-instrument MIDI arrangements (strings, drums, accompaniment tracks) should be reduced to piano tracks before passing to `--reference`.
-- **MusicXML & acoustic audio:** `.musicxml` loading currently raises `NotImplementedError` (planned optional `[score]` extra via `music21`), and acoustic audio-to-MIDI transcription is out of scope for v1.
+- **Solo-piano references:** Multi-instrument MIDI/MusicXML arrangements (strings, drums, accompaniment tracks) should be reduced to piano tracks/parts before passing to `--reference`.
+- **Acoustic audio-to-MIDI (`transcribe`):** The built-in NumPy DSP backend is a lightweight prototype aimed at clean solo-piano `.wav` recordings (dry or lightly reverberant); dense polyphony and heavy sustain pedal benefit from installing the optional `[audio]` (`basic-pitch`) neural backend.
 - **Score-free hand balance:** Without a two-track reference score, LH/RH attribution falls back to a fixed pitch split (`--split-pitch`, default MIDI 60 / C4).
 
 ---

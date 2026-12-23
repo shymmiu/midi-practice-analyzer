@@ -13,6 +13,12 @@ from .align import (
     compute_local_bpm,
     load_reference_score,
 )
+from .audio import (
+    TranscribeConfig,
+    TranscribedNote,
+    transcribe_audio_dsp,
+    transcribe_wav_to_midi,
+)
 from .metrics import (
     AnalysisConfig,
     AnalysisReport,
@@ -21,6 +27,7 @@ from .metrics import (
     ScoreSummary,
     analyze_midi,
 )
+from .musicxml import load_musicxml_score
 from .parser import (
     NoteEvent,
     ParsedMidi,
@@ -33,7 +40,7 @@ from .record import RecordedEvent, write_recorded_events
 from .report import render_html_report, write_html_report
 from .store import BarDiff, PracticeStore, StoredBarStats, TakeComparison, TakeRecord
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -59,14 +66,19 @@ __all__ = [
     "TakeRecord",
     "TempoEvent",
     "TimeSignatureEvent",
+    "TranscribeConfig",
+    "TranscribedNote",
     "align_to_score",
     "analyze_midi",
     "cluster_onsets",
     "compute_iois",
     "compute_local_bpm",
+    "load_musicxml_score",
     "load_reference_score",
     "parse_midi",
     "render_html_report",
+    "transcribe_audio_dsp",
+    "transcribe_wav_to_midi",
     "write_html_report",
     "write_recorded_events",
 ]
