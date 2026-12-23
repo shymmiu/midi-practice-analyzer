@@ -1074,17 +1074,21 @@
     }
 
     let preferred = null;
+    let fallbackNonThrough = null;
     for (const inp of inputs) {
+      const name = inp.name || inp.id;
       const opt = document.createElement('option');
       opt.value = inp.id;
-      opt.textContent = inp.name || inp.id;
+      opt.textContent = name;
       inputSelect.appendChild(opt);
       if (inp.id === prev) preferred = inp.id;
-      if (!preferred && /um-one|roland|yamaha|kawai|casio|piano|midi/i.test(inp.name || '')) {
+      const isThrough = /through/i.test(name);
+      if (!isThrough && !fallbackNonThrough) fallbackNonThrough = inp.id;
+      if (!preferred && !isThrough && /um-one|roland|yamaha|kawai|casio|piano|nord|korg|arturia|akai/i.test(name)) {
         preferred = inp.id;
       }
     }
-    const chosen = preferred || inputs[0].id;
+    const chosen = preferred || fallbackNonThrough || inputs[0].id;
     inputSelect.value = chosen;
     connectInput(chosen);
   }
