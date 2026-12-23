@@ -1,0 +1,173 @@
+# midi-practice-analyzer
+
+A clean, CLI-first **MIDI piano practice analyzer** that turns recorded `.mid` performances (and optional live USB-MIDI captures) into concrete, bar-level practice feedback.
+
+> **Core question:** Which exact bars need work, and what specifically went wrong there — accuracy, timing, evenness, hand balance, chord synchrony, or pedalling?
+
+Designed to **measure honestly without policing musicality**: expressive *rubato*, rolled chords, and inter-phrase pauses are separated from local rhythmic instability, and raw quantitative metrics are always reported alongside configurable thresholds.
+
+![Piano-roll diff preview](docs/piano-roll-diff-preview.svg)
+
+*Inline SVG piano-roll diff from `fixtures/05_wrong_and_dropped_note.mid` vs. `fixtures/05_reference.mid`: reference score ghosts, green matched notes, red wrong pitch with dashed connector (`E4 → F#4` in m.2), and dashed pink missed note (`C5` in m.3).*
+
+---
+
+## Features
+
+- **Score-free analysis (works on any `.mid`):**
+  - Tempo curve & rush/drag deviation windows against median or `--target-bpm`.
+  - Articulation evenness: median IOI, IQR, pause-filtered IOI CV (robust to inter-phrase pauses) alongside raw CV, plus velocity std dev.
+  - Hand balance (`LH` vs. `RH` mean velocity & ratio) with configurable split pitch.
+  - Chord synchrony (onset spread in ms, distinguishing tight chords, sloppy chords, and wide rolls).
+  - Sustain pedal (`CC 64`) tracking with separate `key_release_s` and `pedal_release_s` plus harmonic pedal-bleed detection.
+- **Score-aligned DTW (pass `--reference <score.mid>`):**
+  - Constrained Sakoe-Chiba DTW over 12-bin pitch-chroma frames with automatic subsequence (excerpt) DTW and explicit `--bars START-END` slicing.
+  - Anchor-bounded chord rescue so expressively rolled/shifted block chords surrounded by pauses are matched cleanly instead of double-counted as missed + extra.
+  - Separates **local bar-internal timing error** (used in problem-bar scoring) from **cumulative global drift** (informational metadata).
+  - Automatic RH/LH track-based hand balance when the reference score separates hands (handles hand crossings over C4).
+  - Transparent, weighted **Top Problem Bars** ranking.
+- **Self-contained HTML/SVG visual report (`--html report.html`):** zero external plotting dependencies — inline SVG piano-roll diff overlay, BPM-by-bar curve, and per-bar problem heatmap.
+- **SQLite longitudinal practice log:** `log`, `history`, and `compare <take_a> <take_b>` to track whether problem bars actually improve across sessions.
+- **Optional live USB-MIDI capture & local tools:** `record` CLI command (`python-rtmidi`), plus standalone browser Web MIDI visualizer (`tools/live_visualizer.html`) and PipeWire/FluidSynth piano monitor (`tools/play_piano.py`).
+
+---
+
+## Architecture
+
+```text
+Recorded .mid (+ optional reference .mid, or live USB-MIDI)
+        │
+        ▼
+  parser.py   ──▶ NoteEvent (key_release_s + pedal_release_s), PedalEvent, tempo/time-sig map
+        │
+        ▼
+  align.py    ──▶ Tier 1: onset clustering, IOIs, sliding-window BPM
+        │         Tier 2: Sakoe-Chiba / subsequence DTW + anchor-bounded chord rescue
+        ▼
+  metrics.py  ──▶ tempo drift, pause-robust IOI/velocity evenness, hand balance,
+        │         chord synchrony, pedal bleed, local bar timing & problem-bar ranking
+        ├──▶ store.py   (SQLite history: log / history / compare)
+        └──▶ report.py  (self-contained HTML/SVG piano-roll diff, BPM curve, bar heatmap)
+```
+
+---
+
+## Quickstart
+
+Requires **Python 3.11+**.
+
+```bash
+git clone <repo-url> midi-practice-analyzer
+cd midi-practice-analyzer
+python3.11 -m venv .venv
+source .venv/bin/activate
+
+# Core install (mido + numpy only)
+pip install -e .
+
+# Optional extras
+pip install -e ".[dev]"   # pytest
+pip install -e ".[live]"  # python-rtmidi for `midi-analyze record`
+```
+
+Generate (or regenerate) the deterministic synthetic fixtures:
+
+```bash
+python scripts/make_fixtures.py
+```
+
+---
+
+## CLI Usage
+
+### 1. Score-free analysis
+
+```bash
+midi-analyze analyze fixtures/02_tempo_rush.mid --target-bpm 120
+midi-analyze analyze fixtures/03_uneven_sixteenths.mid --subdivision 4
+midi-analyze analyze fixtures/06_sloppy_vs_tight_chords.mid --json
+```
+
+### 2. Score-aligned DTW + HTML/SVG visual report
+
+```bash
+midi-analyze analyze fixtures/05_wrong_and_dropped_note.mid \
+  --reference fixtures/05_reference.mid \
+  --html report.html
+```
+
+Sample output:
+
+```text
+MIDI Practice Analysis — 05_wrong_and_dropped_note.mid
+========================================================
+Duration: 7.92s | Notes: 15 | Onset clusters: 15
+
+Tempo & Drift
+  Baseline (median): 120.0 BPM | Median: 120.0 BPM
+  Local range: 120.0–120.0 BPM | Max rush: +0.0% | Max drag: +0.0%
+
+Evenness
+  IOI: median 500.0 ms (IQR 0.0 ms) | mean 535.7 ms | raw CV 24.0%
+  Velocity: mean 75.0 | std 0.0 | worst window std 0.0
+
+Score Alignment (DTW vs 05_reference.mid — 4 bars (m.1-m.4))
+  Accuracy: 87.5% | Matched: 14 | Wrong: 1 | Missed: 1 | Extra: 0
+  Pace ratio (perf/ref): 1.00x | Mean |local timing|: 0.0 ms | Global drift: 0 ms
+  Top Problem Bars:
+    m.2   score= 3.00  bpm=120.0  1 wrong (E4->F#4)
+    m.3   score= 3.00  bpm=120.0  1 missed (C5)
+```
+
+For partial practice excerpts, subsequence DTW detects the played bar range automatically, or you can slice explicitly with `--bars 1-6`.
+
+### 3. Practice log, history & take-over-take comparison
+
+```bash
+# Log takes into SQLite (defaults to ~/.local/share/midi-practice-analyzer/practice.db)
+midi-analyze log take1.mid --piece bwv-866 --reference score.mid --subdivision 8 --note "first pass"
+midi-analyze log take2.mid --piece bwv-866 --reference score.mid --subdivision 8 --note "fixed m.2"
+
+# Review history and compare two takes bar-by-bar
+midi-analyze history --piece bwv-866
+midi-analyze compare 1 2
+```
+
+### 4. Live USB-MIDI capture (optional `[live]` extra)
+
+```bash
+midi-analyze record --list-ports
+midi-analyze record --piece bwv-866 --reference score.mid --subdivision 8 --log --html report.html
+```
+
+Or use the standalone zero-dependency browser visualizer (Chrome / Firefox with Web MIDI):
+
+```bash
+python3 -m http.server 8765 --bind 127.0.0.1 -d tools
+# Open http://127.0.0.1:8765/live_visualizer.html
+```
+
+---
+
+## Testing
+
+All tests run deterministically offline against synthetic `.mid` fixtures with zero hardware required:
+
+```bash
+pytest -v
+```
+
+---
+
+## Honest Limitations
+
+- **Single-pass assumption for DTW:** Full-score and subsequence DTW expect a continuous forward pass. Skipping repeats or restarting mid-take will degrade alignment — slice with `--bars` or record separate passes.
+- **Solo-piano `.mid` references:** Multi-instrument MIDI arrangements (strings, drums, accompaniment tracks) should be reduced to piano tracks before passing to `--reference`.
+- **MusicXML & acoustic audio:** `.musicxml` loading currently raises `NotImplementedError` (planned optional `[score]` extra via `music21`), and acoustic audio-to-MIDI transcription is out of scope for v1.
+- **Score-free hand balance:** Without a two-track reference score, LH/RH attribution falls back to a fixed pitch split (`--split-pitch`, default MIDI 60 / C4).
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

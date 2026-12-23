@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "midi-practice-analyzer"
 version = "0.3.0"
 description = "CLI-first MIDI piano practice analyzer for timing, evenness, hand balance, chord synchrony, and sustain pedal feedback."
-readme = "PLAN.md"
+readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [

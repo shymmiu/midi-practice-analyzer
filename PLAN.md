@@ -135,9 +135,9 @@ midi-practice-analyzer/
 - [x] Optional `--live` capture command (`record --piece ...`) using `mido` + `python-rtmidi` with monotonic timestamps (requires USB-MIDI hardware).
 
 ### Phase 4 — GitHub Polish & Optional Extensions
-- [ ] Add GitHub Actions CI running `pytest` on Python 3.11+ (synthetic fixtures only, zero hardware).
-- [ ] Write a sharp `README.md` with a real piano-roll diff screenshot/SVG, quickstart CLI examples, architecture overview, and honest limitations.
-- [ ] Scrub any local/personal paths and tag `v0.1.0`.
+- [x] Add GitHub Actions CI running `pytest` on Python 3.11+ (synthetic fixtures only, zero hardware).
+- [x] Write a sharp `README.md` with a real piano-roll diff screenshot/SVG, quickstart CLI examples, architecture overview, and honest limitations.
+- [x] Scrub any local/personal paths and prepare release metadata.
 - [ ] Optional follow-ups: MusicXML score input (`music21`), acoustic audio-to-MIDI prototype (only if practising on an acoustic piano without MIDI output).
 
 ---
