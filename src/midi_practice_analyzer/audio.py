@@ -307,7 +307,14 @@ def transcribe_wav_to_midi(
                 "Backend 'basic-pitch' requires the optional [audio] extra "
                 "(`pip install basic-pitch`). Use `--backend dsp` for zero-dep WAV transcription."
             ) from exc
-        _model_out, midi_data, note_events = predict(str(in_path))
+        _model_out, midi_data, note_events = predict(
+            str(in_path),
+            onset_threshold=0.35,
+            frame_threshold=0.22,
+            minimum_note_length=58.0,
+            minimum_frequency=27.5,
+            maximum_frequency=4200.0,
+        )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         midi_data.write(str(out_path))
         transcribed = [
