@@ -177,7 +177,7 @@ pytest -v
 
 ---
 
-## Honest Limitations
+## Limitations
 
 - **Single-pass assumption for DTW:** Full-score and subsequence DTW expect a continuous forward pass. Skipping repeats or restarting mid-take will degrade alignment — slice with `--bars` or record separate passes.
 - **Solo-piano references:** Multi-instrument MIDI/MusicXML arrangements (strings, drums, accompaniment tracks) should be reduced to piano tracks/parts before passing to `--reference`.
