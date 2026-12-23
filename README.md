@@ -62,7 +62,7 @@ Recorded .mid (+ optional reference .mid, or live USB-MIDI)
 Requires **Python 3.11+**.
 
 ```bash
-git clone <repo-url> midi-practice-analyzer
+git clone https://github.com/shymmiu/midi-practice-analyzer.git
 cd midi-practice-analyzer
 python3.11 -m venv .venv
 source .venv/bin/activate
