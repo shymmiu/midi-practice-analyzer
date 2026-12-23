@@ -29,7 +29,10 @@ Designed to **measure honestly without policing musicality**: expressive *rubato
   - Transparent, weighted **Top Problem Bars** ranking.
 - **Self-contained HTML/SVG visual report (`--html report.html`):** zero external plotting dependencies — inline SVG piano-roll diff overlay, BPM-by-bar curve, and per-bar problem heatmap.
 - **SQLite longitudinal practice log:** `log`, `history`, and `compare <take_a> <take_b>` to track whether problem bars actually improve across sessions.
-- **Optional live USB-MIDI capture & acoustic prototype:** `record` CLI command (`python-rtmidi`), `transcribe` acoustic `.wav`-to-`.mid` prototype (zero-dep NumPy DSP + optional `basic-pitch`), plus browser Web MIDI visualizer (`tools/live_visualizer.html`) and PipeWire/FluidSynth piano monitor (`tools/play_piano.py`).
+- **Optional live USB-MIDI capture, browser visualizer & acoustic prototype:**
+  - `record` CLI command (`python-rtmidi`) and `transcribe` acoustic `.wav`-to-`.mid` prototype (zero-dep NumPy DSP + optional `basic-pitch`).
+  - Standalone browser visualizer ([tools/live_visualizer.html](tools/live_visualizer.html)) backed by [tools/serve_visualizer.py](tools/serve_visualizer.py): live USB-MIDI piano roll, **Microphone (Acoustic)** `.wav` recording mode, direct MIDI/audio analysis via the **Analyze…** modal, and **automatic reference score recommendation** (`/api/recommend` powered by `recommend.py`).
+  - PipeWire/FluidSynth piano monitor ([tools/play_piano.py](tools/play_piano.py)).
 
 ---
 
@@ -47,8 +50,9 @@ Recorded .mid (+ optional reference .mid, or live USB-MIDI)
         ▼
   metrics.py  ──▶ tempo drift, pause-robust IOI/velocity evenness, hand balance,
         │         chord synchrony, pedal bleed, local bar timing & problem-bar ranking
-        ├──▶ store.py   (SQLite history: log / history / compare)
-        └──▶ report.py  (self-contained HTML/SVG piano-roll diff, BPM curve, bar heatmap)
+        ├──▶ recommend.py (cached coarse-chroma library matcher for auto reference picking)
+        ├──▶ store.py     (SQLite history: log / history / compare)
+        └──▶ report.py    (self-contained HTML/SVG piano-roll diff, BPM curve, bar heatmap)
 ```
 
 ---
@@ -134,19 +138,22 @@ midi-analyze history --piece bwv-866
 midi-analyze compare 1 2
 ```
 
-### 4. Live USB-MIDI capture (optional `[live]` extra)
+### 4. Live USB-MIDI capture, browser visualizer & automatic score recommendation
 
 ```bash
+# CLI live capture (requires optional [live] extra)
 midi-analyze record --list-ports
 midi-analyze record --piece bwv-866 --reference score.mid --subdivision 8 --log --html report.html
-```
 
-Or use the standalone browser visualizer (Chrome / Firefox with Web MIDI) with its built-in **Analyze…** button to compare recordings against any reference `.mid` directly in the browser:
-
-```bash
-python tools/serve_visualizer.py
+# Browser visualizer + local analyzer server (USB-MIDI or Microphone acoustic recording)
+python tools/serve_visualizer.py --scores-dir ./scores
 # Open http://127.0.0.1:8765/live_visualizer.html
 ```
+
+In the browser visualizer (`tools/live_visualizer.html` + `tools/serve_visualizer.py`):
+- **USB-MIDI or Microphone (Acoustic):** pick your USB-MIDI controller for real-time scrolling keys & `.mid` recording, or pick **`🎤 Microphone (Acoustic)`** in the **Input** dropdown to record a 16-bit mono `.wav` take directly from your microphone and transcribe it via the acoustic backend (`basic-pitch` when installed, or built-in DSP).
+- **In-browser Analyze… modal:** analyze the take you just recorded (`.mid` or mic `.wav`) or browse for any `.mid`, `.wav`, `.mp3`, `.m4a`, `.flac`, or `.ogg` file against a `.mid` / `.musicxml` / `.mxl` reference score and open the HTML/SVG report in a new tab.
+- **Automatic reference score recommendation:** `tools/serve_visualizer.py` exposes `POST /api/recommend` (scanning `scores/`, `~/Downloads`, `~/Music`, plus any `--scores-dir` folders) so the **Analyze…** modal automatically suggests and ranks the closest matching reference scores for your take. The underlying recommender is also available as a Python library API (`midi_practice_analyzer.recommend`: `ReferenceLibrary`, `discover_reference_scores`, `recommend_references`; it is library/visualizer functionality rather than a standalone CLI subcommand).
 
 ### 5. Acoustic audio-to-MIDI prototype (`.wav` → `.mid`)
 
