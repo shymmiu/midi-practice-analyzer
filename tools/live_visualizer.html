@@ -803,6 +803,10 @@
   const rollNotes = [];
   // Pedal intervals for visual shading: { startMs, endMs: number|null }
   const pedalSpans = [];
+  // Active pedal channels per CC (64 sustain, 66 sostenuto, 67 soft)
+  const openPedalChannels = { 64: new Set(), 66: new Set(), 67: new Set() };
+  // Monotonic session token guarding async microphone initialization
+  let inputSessionId = 0;
 
   // Rolling velocity stats for balance bar
   const recentLH = [];
@@ -871,6 +875,15 @@
     const geo = keyGeo.get(splitPitch);
     if (!geo) return;
     splitMarker.style.left = `${geo.xPct}%`;
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function setStatus(kind, msg, bannerMsg) {
@@ -1050,6 +1063,11 @@
   function handlePedal(value, channel, tMs) {
     pedalValue = value;
     const nowDown = value >= 64;
+    if (nowDown) {
+      openPedalChannels[64].add(channel & 0x0f);
+    } else {
+      openPedalChannels[64].delete(channel & 0x0f);
+    }
     if (nowDown && !pedalDown) {
       pedalSpans.push({ startMs: tMs, endMs: null });
     } else if (!nowDown && pedalDown) {
@@ -1076,6 +1094,8 @@
 
   function handleSoftPedal(value, channel, tMs) {
     const nowDown = value >= 64;
+    if (nowDown) openPedalChannels[67].add(channel & 0x0f);
+    else openPedalChannels[67].delete(channel & 0x0f);
     softPedalDown = nowDown;
     softPedalPill.textContent = `CC 67: ${nowDown ? `ON (${value})` : 'OFF'}`;
     softPedalPill.classList.toggle('soft-on', nowDown);
@@ -1085,7 +1105,10 @@
   }
 
   function handleSostenuto(value, channel, tMs) {
-    sostenutoDown = value >= 64;
+    const nowDown = value >= 64;
+    if (nowDown) openPedalChannels[66].add(channel & 0x0f);
+    else openPedalChannels[66].delete(channel & 0x0f);
+    sostenutoDown = nowDown;
     if (recording) {
       recordedEvents.push({ tMs: tMs - recordStartMs, bytes: [0xb0 | (channel & 0x0f), 66, value] });
     }
@@ -1130,7 +1153,7 @@
     micMode = false;
   }
 
-  async function startMicrophone() {
+  async function startMicrophone(sessionId) {
     stopMicrophone();
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setStatus('error', 'Mic unsupported', 'Microphone capture is not available in this browser.');
@@ -1138,19 +1161,25 @@
     }
     try {
       setStatus('', 'Requesting mic…', 'Allow microphone access to record acoustic piano audio.');
-      micStream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: false,
           noiseSuppression: false,
           autoGainControl: false,
         },
       });
+      if (sessionId !== inputSessionId) {
+        for (const tr of stream.getTracks()) tr.stop();
+        return;
+      }
+      micStream = stream;
       micMode = true;
       exportBtn.textContent = 'Export .wav';
       setStatus('connected', 'Mic Ready', '<strong>Microphone (Acoustic)</strong> ready — click <strong>● Record</strong>, play, click <strong>■ Stop</strong>, then <strong>Analyze…</strong> (transcribed via <strong>basic-pitch</strong>).');
     } catch (err) {
+      if (sessionId !== inputSessionId) return;
       stopMicrophone();
-      setStatus('error', 'Mic denied', `Microphone access failed: ${err.message}`);
+      setStatus('error', 'Mic denied', `Microphone access failed: ${escapeHtml(err.message)}`);
     }
   }
 
@@ -1184,12 +1213,13 @@
   }
 
   function connectInput(inputId) {
+    const mySession = ++inputSessionId;
     if (activeInput) {
       activeInput.onmidimessage = null;
       activeInput = null;
     }
     if (inputId === MIC_INPUT_ID) {
-      startMicrophone();
+      startMicrophone(mySession);
       return;
     }
     stopMicrophone();
@@ -1203,7 +1233,7 @@
     if (!inp) return;
     activeInput = inp;
     activeInput.onmidimessage = onMidiMessage;
-    setStatus('connected', 'Connected', `Listening to <strong>${inp.name}</strong> — play a note or press the sustain pedal.`);
+    setStatus('connected', 'Connected', `Listening to <strong>${escapeHtml(inp.name)}</strong> — play a note or press the sustain pedal.`);
   }
 
   function populateInputs() {
@@ -1251,6 +1281,9 @@
 
     const chosen = preferred || fallbackNonThrough || inputs[0].id;
     inputSelect.value = chosen;
+    if (activeInput && activeInput.id === chosen) {
+      return;
+    }
     connectInput(chosen);
   }
 
@@ -1266,7 +1299,7 @@
       populateInputs();
     } catch (err) {
       populateInputs();
-      setStatus('error', 'MIDI denied', `MIDI access failed: ${err.message}. You can still use <strong>🎤 Microphone (Acoustic)</strong>.`);
+      setStatus('error', 'MIDI denied', `MIDI access failed: ${escapeHtml(err.message)}. You can still use <strong>🎤 Microphone (Acoustic)</strong>.`);
     }
   }
 
@@ -1664,13 +1697,25 @@
         micRecorder.stop();
       } else {
         const tMs = performance.now() - recordStartMs;
-        // Flush any still-open notes/pedal cleanly into the recorded take
+        // Flush any still-open notes/pedals per active channel cleanly into the recorded take
         for (const [p, s] of liveKeys.entries()) {
           if (s.keyDown) recordedEvents.push({ tMs, bytes: [0x80 | (s.channel & 0x0f), p, 0] });
         }
-        if (pedalDown) recordedEvents.push({ tMs, bytes: [0xb0, 64, 0] });
-        if (sostenutoDown) recordedEvents.push({ tMs, bytes: [0xb0, 66, 0] });
-        if (softPedalDown) recordedEvents.push({ tMs, bytes: [0xb0, 67, 0] });
+        for (const cc of [64, 66, 67]) {
+          for (const ch of openPedalChannels[cc]) {
+            recordedEvents.push({ tMs, bytes: [0xb0 | (ch & 0x0f), cc, 0] });
+          }
+          openPedalChannels[cc].clear();
+        }
+        if (pedalDown && !recordedEvents.some((e) => e.tMs === tMs && e.bytes[1] === 64)) {
+          recordedEvents.push({ tMs, bytes: [0xb0, 64, 0] });
+        }
+        if (sostenutoDown && !recordedEvents.some((e) => e.tMs === tMs && e.bytes[1] === 66)) {
+          recordedEvents.push({ tMs, bytes: [0xb0, 66, 0] });
+        }
+        if (softPedalDown && !recordedEvents.some((e) => e.tMs === tMs && e.bytes[1] === 67)) {
+          recordedEvents.push({ tMs, bytes: [0xb0, 67, 0] });
+        }
       }
       recBtn.textContent = '● Record';
       recBtn.classList.remove('recording');
@@ -1748,13 +1793,18 @@
     const windowMs = historySec * 1000;
     const cutoff = now - windowMs - 500;
 
-    // Prune old completed items
-    while (rollNotes.length && rollNotes[0].endMs !== null && rollNotes[0].endMs < cutoff) {
-      rollNotes.shift();
+    // Prune all completed items older than cutoff (even if an earlier note/pedal is stuck open)
+    function pruneCompleted(arr) {
+      let w = 0;
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        if (item.endMs !== null && item.endMs < cutoff) continue;
+        arr[w++] = item;
+      }
+      arr.length = w;
     }
-    while (pedalSpans.length && pedalSpans[0].endMs !== null && pedalSpans[0].endMs < cutoff) {
-      pedalSpans.shift();
-    }
+    pruneCompleted(rollNotes);
+    pruneCompleted(pedalSpans);
 
     ctx.clearRect(0, 0, w, h);
 

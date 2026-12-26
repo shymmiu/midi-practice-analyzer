@@ -13,17 +13,20 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 from dataclasses import asdict
 from http import HTTPStatus
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
 import threading
+import traceback
 from typing import Any
+from urllib.parse import urlsplit
 import uuid
 
-from midi_practice_analyzer.align import load_reference_score, slice_reference_score
+from midi_practice_analyzer.align import load_reference_score, parse_bar_range, slice_reference_score
 from midi_practice_analyzer.audio import transcribe_wav_to_midi
 from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi, summarize_bar_tempo
 from midi_practice_analyzer.parser import parse_midi
@@ -38,7 +41,21 @@ _REPORTS_LOCK = threading.Lock()
 _REPORTS: dict[str, str] = {}
 _MAX_CACHED_REPORTS = 20
 _AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg"}
+_LIBRARY_LOCK = threading.Lock()
 _LIBRARY = ReferenceLibrary(DEFAULT_SCORE_DIRS)
+_ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _sanitize_filename(raw: Any, default: str) -> str:
+    """Return a safe single-segment filename or raise ValueError on traversal."""
+    if raw is None or str(raw).strip() == "":
+        return default
+    name = Path(str(raw)).name
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError(f"Invalid filename: {raw!r}")
+    if name.startswith(".") and Path(name).stem == name:
+        raise ValueError(f"Invalid filename: {raw!r}")
+    return name
 
 
 def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = None) -> tuple[dict[str, Any], str]:
@@ -50,24 +67,26 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
     if not take_b64 or not isinstance(take_b64, str):
         raise ValueError("Missing 'take_b64' MIDI payload.")
 
-    take_name = Path(str(payload.get("take_name") or "recording.mid")).name
+    take_name = _sanitize_filename(payload.get("take_name"), "recording.mid")
     take_bytes = base64.b64decode(take_b64)
 
     ref_b64 = payload.get("ref_b64")
     ref_path_arg = str(payload.get("ref_path") or "").strip()
-    ref_name = Path(str(payload.get("ref_name") or "reference.mid")).name if ref_b64 else None
+    ref_name = _sanitize_filename(payload.get("ref_name"), "reference.mid") if ref_b64 else None
     ref_bytes = base64.b64decode(ref_b64) if ref_b64 else None
 
     resolved_server_ref: Path | None = None
     if not ref_bytes and ref_path_arg:
-        allowed = {p.resolve() for p in discover_reference_scores(_LIBRARY.search_dirs)}
+        with _LIBRARY_LOCK:
+            allowed = {p.resolve() for p in discover_reference_scores(_LIBRARY.search_dirs)}
         cand = Path(ref_path_arg).resolve()
         if cand not in allowed:
             raise ValueError(f"Reference score not in allowed score directories: {cand.name}")
         resolved_server_ref = cand
         ref_name = cand.name
 
-    subdivision = float(payload.get("subdivision") or 1.0)
+    sub_raw = payload.get("subdivision")
+    subdivision = 1.0 if sub_raw in (None, "") else float(sub_raw)
     if subdivision <= 0:
         raise ValueError("subdivision must be > 0")
 
@@ -101,9 +120,7 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
             score = load_reference_score(resolved_server_ref)
 
         if score is not None and bars_raw:
-            parts = bars_raw.split("-")
-            start_m = int(parts[0])
-            end_m = int(parts[1]) if len(parts) == 2 else start_m
+            start_m, end_m = parse_bar_range(bars_raw)
             score = slice_reference_score(score, start_m, end_m)
 
         cfg = AnalysisConfig(target_bpm=target_bpm, subdivision=subdivision)
@@ -114,9 +131,9 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
 
         logged_id: int | None = None
         if log_piece:
-            store = PracticeStore(db_path)
-            rec = store.log_take(log_piece, report, note=note)
-            logged_id = rec.id
+            with PracticeStore(db_path) as store:
+                rec = store.log_take(log_piece, report, note=note)
+                logged_id = rec.id
 
     sa = report.score_alignment
     bar_tempo = summarize_bar_tempo(report)
@@ -176,9 +193,10 @@ def recommend_payload(
     if not take_b64 or not isinstance(take_b64, str):
         raise ValueError("Missing 'take_b64' payload.")
 
-    take_name = Path(str(payload.get("take_name") or "recording.mid")).name
+    take_name = _sanitize_filename(payload.get("take_name"), "recording.mid")
     take_bytes = base64.b64decode(take_b64)
-    top_k = int(payload.get("top_k") or 3)
+    top_k_raw = payload.get("top_k")
+    top_k = 3 if top_k_raw in (None, "") else int(top_k_raw)
     lib = library or _LIBRARY
 
     with tempfile.TemporaryDirectory(prefix="midi_rec_") as td:
@@ -190,7 +208,11 @@ def recommend_payload(
             audio_backend = str(payload.get("audio_backend") or "auto")
             take_path, _, _ = transcribe_wav_to_midi(take_path, midi_out, backend=audio_backend)
         parsed = parse_midi(take_path)
-        recs = lib.recommend(parsed, top_k=top_k)
+        if lib is _LIBRARY:
+            with _LIBRARY_LOCK:
+                recs = lib.recommend(parsed, top_k=top_k)
+        else:
+            recs = lib.recommend(parsed, top_k=top_k)
 
     return {"recommendations": [asdict(r) for r in recs]}
 
@@ -205,11 +227,15 @@ def _store_report(html: str) -> str:
     return report_id
 
 
-class VisualizerHandler(SimpleHTTPRequestHandler):
-    """Serves tools/ files plus /api/analyze and cached /reports/<id>.html."""
+def _hostname_from_header(value: str) -> str | None:
+    if not value:
+        return None
+    parsed = urlsplit(value if "://" in value else f"http://{value}")
+    return parsed.hostname.lower() if parsed.hostname else None
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, directory=str(TOOLS_DIR), **kwargs)
+
+class VisualizerHandler(BaseHTTPRequestHandler):
+    """Serves allowlisted live_visualizer.html plus /api/* and cached /reports/<id>.html."""
 
     def _send_json(self, status: int, body: dict[str, Any]) -> None:
         raw = json.dumps(body).encode("utf-8")
@@ -219,33 +245,67 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_html(self, status: int, html_bytes: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(html_bytes)))
+        self.end_headers()
+        self.wfile.write(html_bytes)
+
+    def _is_same_local_origin(self) -> bool:
+        allowed_hosts = set(_ALLOWED_LOCAL_HOSTS)
+        bound = getattr(self.server, "server_address", None)
+        if isinstance(bound, tuple) and bound:
+            allowed_hosts.add(str(bound[0]).lower())
+        host = self.headers.get("Host", "")
+        if host:
+            host_name = _hostname_from_header(host)
+            if host_name not in allowed_hosts:
+                return False
+        origin = self.headers.get("Origin", "")
+        if origin:
+            origin_host = _hostname_from_header(origin)
+            if origin_host not in allowed_hosts:
+                return False
+        return True
+
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/":
-            self.path = "/live_visualizer.html"
-            super().do_GET()
+        route = urlsplit(self.path).path
+        if route in ("/", "/live_visualizer.html"):
+            viz_path = TOOLS_DIR / "live_visualizer.html"
+            if not viz_path.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND, "live_visualizer.html not found")
+                return
+            self._send_html(HTTPStatus.OK, viz_path.read_bytes())
             return
-        if self.path == "/api/health":
+        if route == "/api/health":
             self._send_json(HTTPStatus.OK, {"ok": True})
             return
-        if self.path.startswith("/reports/") and self.path.endswith(".html"):
-            rid = self.path.removeprefix("/reports/").removesuffix(".html")
+        if route.startswith("/reports/") and route.endswith(".html"):
+            rid = route.removeprefix("/reports/").removesuffix(".html")
             with _REPORTS_LOCK:
                 html = _REPORTS.get(rid)
             if html is None:
                 self.send_error(HTTPStatus.NOT_FOUND, "Report not found or expired")
                 return
-            raw = html.encode("utf-8")
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send_html(HTTPStatus.OK, html.encode("utf-8"))
             return
-        super().do_GET()
+        self.send_error(HTTPStatus.NOT_FOUND, "Not found")
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path not in ("/api/analyze", "/api/recommend"):
+        route = urlsplit(self.path).path
+        if route not in ("/api/analyze", "/api/recommend"):
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
+            return
+        if not self._is_same_local_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin or untrusted Host request blocked"})
+            return
+        ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                {"error": "Content-Type must be application/json"},
+            )
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -254,7 +314,9 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
                 return
             raw = self.rfile.read(length)
             payload = json.loads(raw.decode("utf-8"))
-            if self.path == "/api/recommend":
+            if not isinstance(payload, dict):
+                raise ValueError("JSON payload must be an object")
+            if route == "/api/recommend":
                 result = recommend_payload(payload)
                 self._send_json(HTTPStatus.OK, result)
                 return
@@ -262,8 +324,11 @@ class VisualizerHandler(SimpleHTTPRequestHandler):
             rid = _store_report(html)
             summary["report_url"] = f"/reports/{rid}.html"
             self._send_json(HTTPStatus.OK, summary)
-        except Exception as exc:
+        except (ValueError, json.JSONDecodeError, binascii.Error, KeyError, FileNotFoundError) as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            traceback.print_exc()
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"Internal error: {exc}"})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -279,10 +344,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.scores_dir:
-        for d in args.scores_dir:
-            p = Path(d).expanduser()
-            if p not in _LIBRARY.search_dirs:
-                _LIBRARY.search_dirs.insert(0, p)
+        with _LIBRARY_LOCK:
+            for d in args.scores_dir:
+                p = Path(d).expanduser()
+                if p not in _LIBRARY.search_dirs:
+                    _LIBRARY.search_dirs.insert(0, p)
 
     server = ThreadingHTTPServer((args.host, args.port), VisualizerHandler)
     print(f"Serving MIDI Visualizer + Analyzer on http://{args.host}:{args.port}/live_visualizer.html", flush=True)

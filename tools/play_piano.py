@@ -73,6 +73,14 @@ def _load_fluidsynth() -> ctypes.CDLL:
     lib.fluid_synth_noteoff.restype = ci
     lib.fluid_synth_cc.argtypes = [vp, ci, ci, ci]
     lib.fluid_synth_cc.restype = ci
+    lib.fluid_synth_program_change.argtypes = [vp, ci, ci]
+    lib.fluid_synth_program_change.restype = ci
+    lib.fluid_synth_channel_pressure.argtypes = [vp, ci, ci]
+    lib.fluid_synth_channel_pressure.restype = ci
+    lib.fluid_synth_pitch_bend.argtypes = [vp, ci, ci]
+    lib.fluid_synth_pitch_bend.restype = ci
+    lib.fluid_synth_key_pressure.argtypes = [vp, ci, ci, ci]
+    lib.fluid_synth_key_pressure.restype = ci
     lib.fluid_synth_set_reverb_group_roomsize.argtypes = [vp, ci, cd]
     lib.fluid_synth_set_reverb_group_damp.argtypes = [vp, ci, cd]
     lib.fluid_synth_set_reverb_group_width.argtypes = [vp, ci, cd]
@@ -94,6 +102,10 @@ def _load_fluidsynth() -> ctypes.CDLL:
     lib.fluid_midi_event_get_control.restype = ci
     lib.fluid_midi_event_get_value.argtypes = [vp]
     lib.fluid_midi_event_get_value.restype = ci
+    lib.fluid_midi_event_get_program.argtypes = [vp]
+    lib.fluid_midi_event_get_program.restype = ci
+    lib.fluid_midi_event_get_pitch.argtypes = [vp]
+    lib.fluid_midi_event_get_pitch.restype = ci
     lib.fluid_synth_handle_midi_event.argtypes = [vp, vp]
     lib.fluid_synth_handle_midi_event.restype = ci
 
@@ -122,6 +134,56 @@ def _find_alsa_port(pattern: str) -> str | None:
     return None
 
 
+def _dispatch_midi_event(lib: object, synth: int, event: int) -> int:
+    """Route a FluidSynth MIDI event across register-split piano channels."""
+    ev_type = lib.fluid_midi_event_get_type(event)
+    if ev_type == 0x90:  # note_on
+        pitch = lib.fluid_midi_event_get_key(event)
+        vel = lib.fluid_midi_event_get_velocity(event)
+        ch = _channel_for_pitch(pitch)
+        if vel > 0:
+            return lib.fluid_synth_noteon(synth, ch, pitch, vel)
+        # vel == 0 is note_off; top undamped register (ch 3, F6+) rings naturally.
+        if ch == 3:
+            return 0
+        return lib.fluid_synth_noteoff(synth, ch, pitch)
+    if ev_type == 0x80:  # note_off
+        pitch = lib.fluid_midi_event_get_key(event)
+        ch = _channel_for_pitch(pitch)
+        if ch == 3:
+            return 0
+        return lib.fluid_synth_noteoff(synth, ch, pitch)
+    if ev_type == 0xB0:  # control_change (sustain CC 64, soft pedal CC 67, etc.)
+        ctrl = lib.fluid_midi_event_get_control(event)
+        val = lib.fluid_midi_event_get_value(event)
+        # Forward pedal/expression CCs to all register channels; preserve our reverb send.
+        if ctrl == 91:
+            return 0
+        for ch in REGISTER_CHANNELS:
+            lib.fluid_synth_cc(synth, ch, ctrl, val)
+        return 0
+    if ev_type == 0xC0:  # program_change
+        prog = lib.fluid_midi_event_get_program(event)
+        for ch in REGISTER_CHANNELS:
+            lib.fluid_synth_program_change(synth, ch, prog)
+        return 0
+    if ev_type == 0xD0:  # channel_pressure
+        val = lib.fluid_midi_event_get_program(event)
+        for ch in REGISTER_CHANNELS:
+            lib.fluid_synth_channel_pressure(synth, ch, val)
+        return 0
+    if ev_type == 0xE0:  # pitch_bend
+        val = lib.fluid_midi_event_get_pitch(event)
+        for ch in REGISTER_CHANNELS:
+            lib.fluid_synth_pitch_bend(synth, ch, val)
+        return 0
+    if ev_type == 0xA0:  # poly_aftertouch
+        key = lib.fluid_midi_event_get_key(event)
+        val = lib.fluid_midi_event_get_value(event)
+        return lib.fluid_synth_key_pressure(synth, _channel_for_pitch(key), key, val)
+    return lib.fluid_synth_handle_midi_event(synth, event)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live grand piano synth for USB-MIDI controllers.")
     parser.add_argument("--sf2", type=Path, default=DEFAULT_SF2, help="Path to .sf2 soundfont.")
@@ -139,118 +201,106 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     lib = _load_fluidsynth()
-    settings = lib.new_fluid_settings()
-    lib.fluid_settings_setstr(settings, b"audio.driver", args.driver.encode())
-    lib.fluid_settings_setint(settings, b"audio.period-size", 128)
-    lib.fluid_settings_setint(settings, b"audio.periods", 3)
-    lib.fluid_settings_setstr(settings, b"midi.driver", b"alsa_seq")
-    lib.fluid_settings_setstr(settings, b"midi.alsa_seq.id", ALSA_CLIENT_ID.encode())
-    lib.fluid_settings_setint(settings, b"midi.autoconnect", 0)
-    lib.fluid_settings_setnum(settings, b"synth.sample-rate", 48000.0)
-    lib.fluid_settings_setnum(settings, b"synth.gain", float(args.gain))
-    lib.fluid_settings_setint(settings, b"synth.polyphony", 256)
-
-    synth = lib.new_fluid_synth(settings)
-    if not synth:
-        print("error: failed to create FluidSynth instance", file=sys.stderr)
-        return 1
-
-    sfont_id = lib.fluid_synth_sfload(synth, str(args.sf2).encode(), 1)
-    if sfont_id < 0:
-        print(f"error: failed to load soundfont: {args.sf2}", file=sys.stderr)
-        return 1
-
-    # Acoustic Grand Piano across register channels with progressive natural release
-    # and lush concert-hall reverb (chorus off for natural acoustic clarity).
-    release_offsets_tc = {0: 350.0, 1: 1100.0, 2: 2000.0, 3: 2400.0}
-    for ch in range(16):
-        lib.fluid_synth_program_select(synth, ch, sfont_id, 0, int(args.program))
-        lib.fluid_synth_cc(synth, ch, 91, max(0, min(127, int(args.reverb_send))))
-        if ch in release_offsets_tc:
-            lib.fluid_synth_set_gen(synth, ch, GEN_VOLENVRELEASE, release_offsets_tc[ch])
-
-    lib.fluid_synth_reverb_on(synth, -1, 1)
-    lib.fluid_synth_set_reverb_group_roomsize(synth, -1, float(args.reverb_room))
-    lib.fluid_synth_set_reverb_group_damp(synth, -1, 0.45)
-    lib.fluid_synth_set_reverb_group_width(synth, -1, 0.72)
-    lib.fluid_synth_set_reverb_group_level(synth, -1, float(args.reverb_level))
-    lib.fluid_synth_chorus_on(synth, -1, 0)
-
-    adriver = lib.new_fluid_audio_driver(settings, synth)
-    if not adriver:
-        print(f"error: failed to start audio driver '{args.driver}'", file=sys.stderr)
-        return 1
-
-    def _on_midi(_data: int, event: int) -> int:
-        ev_type = lib.fluid_midi_event_get_type(event)
-        if ev_type == 0x90:  # note_on
-            pitch = lib.fluid_midi_event_get_key(event)
-            vel = lib.fluid_midi_event_get_velocity(event)
-            ch = _channel_for_pitch(pitch)
-            if vel > 0:
-                return lib.fluid_synth_noteon(synth, ch, pitch, vel)
-            # vel == 0 is note_off; top undamped register (ch 3, F6+) rings naturally.
-            if ch == 3:
-                return 0
-            return lib.fluid_synth_noteoff(synth, ch, pitch)
-        if ev_type == 0x80:  # note_off
-            pitch = lib.fluid_midi_event_get_key(event)
-            ch = _channel_for_pitch(pitch)
-            if ch == 3:
-                return 0
-            return lib.fluid_synth_noteoff(synth, ch, pitch)
-        if ev_type == 0xB0:  # control_change (sustain CC 64, soft pedal CC 67, etc.)
-            ctrl = lib.fluid_midi_event_get_control(event)
-            val = lib.fluid_midi_event_get_value(event)
-            # Forward pedal/expression CCs to all register channels; preserve our reverb send.
-            if ctrl == 91:
-                return 0
-            for ch in REGISTER_CHANNELS:
-                lib.fluid_synth_cc(synth, ch, ctrl, val)
-            return 0
-        return lib.fluid_synth_handle_midi_event(synth, event)
-
-    midi_cb = lib._midi_cb_type(_on_midi)
-    mdriver = lib.new_fluid_midi_driver(settings, midi_cb, synth)
-    if not mdriver:
-        print("error: failed to start ALSA sequencer MIDI driver", file=sys.stderr)
-        return 1
-
-    # Give ALSA a moment to register the new port, then connect USB-MIDI input -> synth.
-    time.sleep(0.3)
-    src_port = args.port or _find_alsa_port(r"um-one|roland|yamaha|kawai|casio|piano")
-    dst_port = _find_alsa_port(re.escape(ALSA_CLIENT_ID))
-
+    settings = None
+    synth = None
+    adriver = None
+    mdriver = None
     connected = False
-    if src_port and dst_port:
-        res = subprocess.run(["aconnect", src_port, dst_port], capture_output=True, text=True)
-        if res.returncode == 0:
-            connected = True
-            print(f"Connected {src_port} -> {dst_port} ({args.sf2.name}, program {args.program}, driver {args.driver})", flush=True)
-        else:
-            print(f"warning: aconnect {src_port} -> {dst_port} failed: {res.stderr.strip()}", flush=True)
-    else:
-        print(f"Ready on {dst_port or ALSA_CLIENT_ID} (no matching source port found yet)", flush=True)
-
-    stop = False
-
-    def _handle_signal(_sig: int, _frame: object) -> None:
-        nonlocal stop
-        stop = True
-
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    src_port: str | None = None
+    dst_port: str | None = None
 
     try:
+        settings = lib.new_fluid_settings()
+        if not settings:
+            print("error: failed to create FluidSynth settings", file=sys.stderr)
+            return 1
+        lib.fluid_settings_setstr(settings, b"audio.driver", args.driver.encode())
+        lib.fluid_settings_setint(settings, b"audio.period-size", 128)
+        lib.fluid_settings_setint(settings, b"audio.periods", 3)
+        lib.fluid_settings_setstr(settings, b"midi.driver", b"alsa_seq")
+        lib.fluid_settings_setstr(settings, b"midi.alsa_seq.id", ALSA_CLIENT_ID.encode())
+        lib.fluid_settings_setint(settings, b"midi.autoconnect", 0)
+        lib.fluid_settings_setnum(settings, b"synth.sample-rate", 48000.0)
+        lib.fluid_settings_setnum(settings, b"synth.gain", float(args.gain))
+        lib.fluid_settings_setint(settings, b"synth.polyphony", 256)
+
+        synth = lib.new_fluid_synth(settings)
+        if not synth:
+            print("error: failed to create FluidSynth instance", file=sys.stderr)
+            return 1
+
+        sfont_id = lib.fluid_synth_sfload(synth, str(args.sf2).encode(), 1)
+        if sfont_id < 0:
+            print(f"error: failed to load soundfont: {args.sf2}", file=sys.stderr)
+            return 1
+
+        # Acoustic Grand Piano across register channels with progressive natural release
+        # and lush concert-hall reverb (chorus off for natural acoustic clarity).
+        release_offsets_tc = {0: 350.0, 1: 1100.0, 2: 2000.0, 3: 2400.0}
+        for ch in range(16):
+            lib.fluid_synth_program_select(synth, ch, sfont_id, 0, int(args.program))
+            lib.fluid_synth_cc(synth, ch, 91, max(0, min(127, int(args.reverb_send))))
+            if ch in release_offsets_tc:
+                lib.fluid_synth_set_gen(synth, ch, GEN_VOLENVRELEASE, release_offsets_tc[ch])
+
+        lib.fluid_synth_reverb_on(synth, -1, 1)
+        lib.fluid_synth_set_reverb_group_roomsize(synth, -1, float(args.reverb_room))
+        lib.fluid_synth_set_reverb_group_damp(synth, -1, 0.45)
+        lib.fluid_synth_set_reverb_group_width(synth, -1, 0.72)
+        lib.fluid_synth_set_reverb_group_level(synth, -1, float(args.reverb_level))
+        lib.fluid_synth_chorus_on(synth, -1, 0)
+
+        adriver = lib.new_fluid_audio_driver(settings, synth)
+        if not adriver:
+            print(f"error: failed to start audio driver '{args.driver}'", file=sys.stderr)
+            return 1
+
+        def _on_midi(_data: int, event: int) -> int:
+            return _dispatch_midi_event(lib, synth, event)
+
+        midi_cb = lib._midi_cb_type(_on_midi)
+        mdriver = lib.new_fluid_midi_driver(settings, midi_cb, synth)
+        if not mdriver:
+            print("error: failed to start ALSA sequencer MIDI driver", file=sys.stderr)
+            return 1
+
+        # Give ALSA a moment to register the new port, then connect USB-MIDI input -> synth.
+        time.sleep(0.3)
+        src_port = args.port or _find_alsa_port(r"um-one|roland|yamaha|kawai|casio|piano")
+        dst_port = _find_alsa_port(re.escape(ALSA_CLIENT_ID))
+
+        if src_port and dst_port:
+            res = subprocess.run(["aconnect", src_port, dst_port], capture_output=True, text=True)
+            if res.returncode == 0:
+                connected = True
+                print(f"Connected {src_port} -> {dst_port} ({args.sf2.name}, program {args.program}, driver {args.driver})", flush=True)
+            else:
+                print(f"warning: aconnect {src_port} -> {dst_port} failed: {res.stderr.strip()}", flush=True)
+        else:
+            print(f"Ready on {dst_port or ALSA_CLIENT_ID} (no matching source port found yet)", flush=True)
+
+        stop = False
+
+        def _handle_signal(_sig: int, _frame: object) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+
         while not stop:
             time.sleep(0.2)
     finally:
         if connected and src_port and dst_port:
             subprocess.run(["aconnect", "-d", src_port, dst_port], capture_output=True)
-        lib.delete_fluid_midi_driver(mdriver)
-        lib.delete_fluid_audio_driver(adriver)
-        lib.delete_fluid_synth(synth)
-        lib.delete_fluid_settings(settings)
+        if mdriver:
+            lib.delete_fluid_midi_driver(mdriver)
+        if adriver:
+            lib.delete_fluid_audio_driver(adriver)
+        if synth:
+            lib.delete_fluid_synth(synth)
+        if settings:
+            lib.delete_fluid_settings(settings)
 
     return 0
 
