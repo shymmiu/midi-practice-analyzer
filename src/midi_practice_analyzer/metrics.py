@@ -735,7 +735,7 @@ def _compute_score_summary(
         )
 
     bar_stats: list[BarStats] = []
-    for m_num, s0, s1 in alignment.measure_bounds_s:
+    for m_num, _s0, _s1 in alignment.measure_bounds_s:
         items = by_bar.get(m_num, [])
         matched = [a for a in items if a.status == "matched"]
         wrong = [a for a in items if a.status == "wrong"]

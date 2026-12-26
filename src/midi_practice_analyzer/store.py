@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 import os
 from pathlib import Path
@@ -287,7 +287,7 @@ class PracticeStore:
         note: str | None = None,
     ) -> TakeRecord:
         """Persist an analyzed take and its per-bar metrics."""
-        ts = recorded_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        ts = recorded_at or datetime.now(UTC).replace(microsecond=0).isoformat()
         sa = report.score_alignment
 
         # Store a compact summary JSON (omitting aligned_notes list to keep DB light).
@@ -339,6 +339,7 @@ class PracticeStore:
                     int(sa.is_excerpt) if sa is not None else None,
                 ),
             )
+            assert cur.lastrowid is not None
             take_id = int(cur.lastrowid)
 
             if sa is not None and sa.bar_stats:

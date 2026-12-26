@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import mido
-import pytest
 
 from midi_practice_analyzer.parser import parse_midi
 from midi_practice_analyzer.record import RecordedEvent, write_recorded_events

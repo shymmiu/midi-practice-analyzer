@@ -74,7 +74,7 @@ def test_transcribe_melody_suppresses_harmonic_ghosts(tmp_path: Path) -> None:
     assert saved.exists()
     assert [n.pitch for n in notes] == [60, 62, 64, 67]
 
-    for exp, got in zip(expected, notes):
+    for exp, got in zip(expected, notes, strict=False):
         assert abs(got.onset_s - exp[1]) < 0.035
 
     parsed = parse_midi(saved)

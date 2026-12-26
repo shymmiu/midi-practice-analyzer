@@ -6,7 +6,6 @@ import importlib.util
 from pathlib import Path
 
 import mido
-import pytest
 
 from midi_practice_analyzer.parser import parse_midi
 from midi_practice_analyzer.recommend import (

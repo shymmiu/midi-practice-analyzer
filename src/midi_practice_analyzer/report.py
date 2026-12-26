@@ -536,11 +536,11 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
     # Segmented SVG path breaks cleanly at None (partial/missing) bars instead of bridging linearly.
     path_cmds: list[str] = []
     pen_down = False
-    for i, (_lbl, bpm, _delta) in enumerate(points):
-        if bpm is None:
+    for i, (_lbl, bpm_opt, _delta) in enumerate(points):
+        if bpm_opt is None:
             pen_down = False
             continue
-        x, y = x_at(i), y_at(bpm)
+        x, y = x_at(i), y_at(bpm_opt)
         path_cmds.append(f"{'L' if pen_down else 'M'}{x:.1f},{y:.1f}")
         pen_down = True
     if path_cmds:
@@ -549,17 +549,17 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
         )
 
     label_stride = max(1, len(points) // 14)
-    for i, (lbl, bpm, delta) in enumerate(points):
+    for i, (lbl, bpm_opt, delta_opt) in enumerate(points):
         x = x_at(i)
-        if bpm is not None:
-            y = y_at(bpm)
-            d = delta or 0.0
+        if bpm_opt is not None:
+            y = y_at(bpm_opt)
+            d = delta_opt or 0.0
             dot_color = (
                 "#f87171"
                 if abs(d) >= report.config.rush_threshold_pct * 1.5
                 else ("#fbbf24" if abs(d) >= report.config.rush_threshold_pct else "#34d399")
             )
-            tip = f"{lbl}: {bpm:.1f} BPM ({d:+.1f}% vs baseline)"
+            tip = f"{lbl}: {bpm_opt:.1f} BPM ({d:+.1f}% vs baseline)"
             parts.append(
                 f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.2" fill="{dot_color}" stroke="#0c1016" stroke-width="1.2">'
                 f'<title>{escape(tip)}</title></circle>'

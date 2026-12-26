@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import json
 from pathlib import Path
 import sys
@@ -14,7 +14,7 @@ from .align import ReferenceScore, load_reference_score, parse_bar_range, slice_
 from .audio import transcribe_wav_to_midi
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi, summarize_bar_tempo
 from .models import fmt_opt as _fmt_opt
-from .parser import parse_midi
+from .parser import ParsedMidi, parse_midi
 from .recommend import ReferenceLibrary
 from .record import list_midi_inputs, record_live_take
 from .report import write_html_report
@@ -398,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _run_analysis(
     midi_path: Path,
     args: argparse.Namespace,
-) -> tuple[object, AnalysisReport, ReferenceScore | None]:
+) -> tuple[ParsedMidi, AnalysisReport, ReferenceScore | None]:
     score: ReferenceScore | None = None
     if args.bars is not None and args.reference is None:
         print("warning: --bars ignored without --reference", file=sys.stderr)
@@ -507,7 +507,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(p)
             return 0
 
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out_mid = Path(args.out) if args.out else Path(f"{args.piece}-{ts}.mid")
         try:
             saved, n_ev, dur_s = record_live_take(

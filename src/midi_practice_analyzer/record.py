@@ -15,11 +15,11 @@ import time
 import mido
 
 from .midi_io import (
-    RECORD_TEMPO_US,
-    RECORD_TPB,
-    RecordedEvent,
+    RECORD_TEMPO_US as RECORD_TEMPO_US,
+    RECORD_TPB as RECORD_TPB,
+    RecordedEvent as RecordedEvent,
     _is_smf_recordable,
-    write_recorded_events,
+    write_recorded_events as write_recorded_events,
 )
 
 

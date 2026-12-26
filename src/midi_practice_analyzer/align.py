@@ -11,12 +11,12 @@ import re
 import mido
 import numpy as np
 
-from .models import ReferenceScore, ScoreNote, TimeSignatureEvent, parse_bar_range
+from .models import ReferenceScore, ScoreNote, TimeSignatureEvent
+from .models import parse_bar_range as parse_bar_range
 from .parser import (
     DEFAULT_TEMPO_US_PER_BEAT,
     NoteEvent,
     ParsedMidi,
-    parse_midi,
     parse_midi_file,
 )
 
@@ -679,11 +679,11 @@ def _dtw_sakoe_chiba_corridor(
             raise RuntimeError(
                 f"Sakoe-Chiba backtrack out of band at i={i}, j={j}, js={js}, width={len(row_ptr)}"
             )
-        move = int(row_ptr[col])
-        if move == 0:
+        move_code = int(row_ptr[col])
+        if move_code == 0:
             i -= 1
             j -= 1
-        elif move == 1:
+        elif move_code == 1:
             i -= 1
         else:
             j -= 1
@@ -1437,7 +1437,7 @@ def align_to_score(
     mean_abs_timing_ms = float(np.mean(abs_local_timings)) if abs_local_timings else 0.0
     mean_abs_global_drift_ms = float(np.mean(abs_global_drifts)) if abs_global_drifts else 0.0
 
-    warp_path = [(float(rk), float(rv)) for rk, rv in zip(r_keys, r_vals)]
+    warp_path = [(float(rk), float(rv)) for rk, rv in zip(r_keys, r_vals, strict=False)]
     measure_range = (
         (active_bounds[0][0], active_bounds[-1][0]) if active_bounds else (0, 0)
     )

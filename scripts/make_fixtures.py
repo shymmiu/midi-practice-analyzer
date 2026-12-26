@@ -72,7 +72,7 @@ def _add_chord(
 ) -> None:
     vels = [velocities] * len(pitches) if isinstance(velocities, int) else velocities
     offs = [0] * len(pitches) if offsets is None else offsets
-    for pitch, vel, off in zip(pitches, vels, offs):
+    for pitch, vel, off in zip(pitches, vels, offs, strict=False):
         _add_note(events, pitch, vel, start_tick + off, max(50, dur_ticks - off), channel=channel)
 
 

@@ -177,8 +177,8 @@ def _apply_sustain_pedal(
     notes: list[NoteEvent] = []
     for idx, rn in enumerate(raw_notes):
         pedal_release_s = rn.key_release_s
-        ch_pedals = pedals_by_channel.get(rn.channel) or fallback_pedals or ()
-        for pedal in ch_pedals:
+        active_pedals: list[PedalEvent] = pedals_by_channel.get(rn.channel) or fallback_pedals or []
+        for pedal in active_pedals:
             if pedal.onset_s > rn.key_release_s:
                 break
             if pedal.onset_s <= rn.key_release_s < pedal.release_s:

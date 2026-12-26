@@ -128,7 +128,7 @@ def test_score_aligned_tempo_kpi_uses_bar_bpms_over_cluster_ioi(
             reasons=b.reasons,
             mean_global_drift_ms=b.mean_global_drift_ms,
         )
-        for b, bpm in zip(base_report.score_alignment.bar_stats, [86.0, 90.0, 90.0, 99.0])
+        for b, bpm in zip(base_report.score_alignment.bar_stats, [86.0, 90.0, 90.0, 99.0], strict=False)
     ]
     report = replace(
         base_report,
