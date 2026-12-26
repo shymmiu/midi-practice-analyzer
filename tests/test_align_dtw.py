@@ -477,5 +477,111 @@ def test_dtw_subsequence_handles_perf_gt_3x_ref() -> None:
     assert len(path) >= 10
 
 
+def test_excerpt_auto_detects_three_of_four_bars_and_slice_rebases_time_sigs(tmp_path: Path) -> None:
+    from midi_practice_analyzer.align import slice_reference_score
+
+    # 4-bar score (bars 1-2 in 4/4, bars 3-4 in 3/4).
+    tpb = 500
+    ref_mid = mido.MidiFile(ticks_per_beat=tpb)
+    raw: list[tuple[int, mido.BaseMessage]] = [
+        (0, mido.MetaMessage("set_tempo", tempo=500_000)),
+        (0, mido.MetaMessage("time_signature", numerator=4, denominator=4)),
+        (8 * tpb, mido.MetaMessage("time_signature", numerator=3, denominator=4)),
+    ]
+    pitches = [60, 62, 64, 65, 67, 69, 71, 72, 74, 72, 71, 69, 67, 65]
+    for i, p in enumerate(pitches):
+        raw.append((i * tpb, mido.Message("note_on", note=p, velocity=78)))
+        raw.append((i * tpb + 420, mido.Message("note_off", note=p, velocity=0)))
+    raw.sort(key=lambda item: (item[0], 0 if item[1].is_meta else (1 if item[1].type == "note_off" else 2)))
+    trk = mido.MidiTrack()
+    last = 0
+    for tick, msg in raw:
+        trk.append(msg.copy(time=tick - last))
+        last = tick
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    ref_mid.tracks.append(trk)
+    ref_path = tmp_path / "meter_ref.mid"
+    ref_mid.save(str(ref_path))
+
+    score = load_reference_score(ref_path)
+    sliced = slice_reference_score(score, 2, 3)
+    assert all(0.0 <= ts.time_s < sliced.duration_s for ts in sliced.time_signatures)
+    assert sliced.time_signatures[0].time_s == pytest.approx(0.0)
+    assert (sliced.time_signatures[0].numerator, sliced.time_signatures[0].denominator) == (4, 4)
+    assert (sliced.time_signatures[-1].numerator, sliced.time_signatures[-1].denominator) == (3, 4)
+
+    # 75%+ excerpt: play bars 2..4 (10 of 14 notes = 71.4% or 12 of 16 in 4/4 = 75%).
+    ref4_notes = [(60 + (i % 7) * 2, 76, i * 500, 420) for i in range(16)]
+    ref4_path = _write_single_track(tmp_path / "ref4_auto.mid", ref4_notes)
+    take_b2_4 = [(p, v, st - 2000, d) for p, v, st, d in ref4_notes[4:]]  # 12/16 = 75%
+    take_path = _write_single_track(tmp_path / "take_b2_4.mid", take_b2_4)
+    al = align_to_score(parse_midi(take_path), load_reference_score(ref4_path))
+    assert al.is_excerpt is True
+    assert al.aligned_measure_range == (2, 4)
+    assert al.missed_count == 0
+    assert al.wrong_count == 0
+
+
+def test_pedaled_final_note_preserves_endpoint(tmp_path: Path) -> None:
+    ref_notes = [
+        (60, 76, 0, 500),
+        (64, 76, 500, 500),
+        (67, 76, 1000, 500),
+        (72, 76, 1500, 500),
+        (60, 76, 2000, 1900),
+    ]
+    ref_path = _write_single_track(tmp_path / "pedal_ref.mid", ref_notes)
+
+    mid = mido.MidiFile(ticks_per_beat=500)
+    trk = mido.MidiTrack()
+    raw: list[tuple[int, mido.BaseMessage]] = [
+        (0, mido.MetaMessage("time_signature", numerator=4, denominator=4)),
+        (0, mido.MetaMessage("set_tempo", tempo=500_000)),
+        (0, mido.Message("note_on", note=60, velocity=76)),
+        (450, mido.Message("note_off", note=60, velocity=0)),
+        (500, mido.Message("note_on", note=64, velocity=76)),
+        (950, mido.Message("note_off", note=64, velocity=0)),
+        (1000, mido.Message("note_on", note=67, velocity=76)),
+        (1450, mido.Message("note_off", note=67, velocity=0)),
+        (1500, mido.Message("note_on", note=72, velocity=76)),
+        (1950, mido.Message("note_off", note=72, velocity=0)),
+        (2000, mido.Message("control_change", control=64, value=127)),
+        (2000, mido.Message("note_on", note=60, velocity=76)),
+        (2300, mido.Message("note_off", note=60, velocity=0)),  # released early at key
+        (3900, mido.Message("control_change", control=64, value=0)),  # held by sustain pedal
+    ]
+    last = 0
+    for tick, msg in raw:
+        trk.append(msg.copy(time=tick - last))
+        last = tick
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    take_path = tmp_path / "pedal_take.mid"
+    mid.save(str(take_path))
+
+    al = align_to_score(parse_midi(take_path), load_reference_score(ref_path), excerpt=False)
+    assert al.missed_count == 0
+    assert al.extra_count == 0
+    assert al.accuracy_pct == pytest.approx(100.0)
+
+
+def test_sakoe_chiba_4800_frames_is_fast() -> None:
+    import time
+    import numpy as np
+    from midi_practice_analyzer.align import _dtw_sakoe_chiba
+
+    rng = np.random.default_rng(7)
+    ref = rng.random((4800, 12), dtype=np.float32)
+    ref /= np.linalg.norm(ref, axis=1, keepdims=True)
+    perf = ref.copy()
+
+    t0 = time.perf_counter()
+    path = _dtw_sakoe_chiba(ref, perf)
+    elapsed = time.perf_counter() - t0
+    assert path[0] == (0, 0)
+    assert path[-1] == (4799, 4799)
+    assert elapsed < 4.0, f"Expected <4s on 4800 frames, got {elapsed:.2f}s"
+
+
 
 

@@ -121,6 +121,8 @@ class EvennessMetrics:
     ioi_filtered_cv: float = 0.0
     worst_window_filtered_ioi_cv: float = 0.0
     ioi_pause_count: int = 0
+    rh_velocity_std: float | None = None
+    lh_velocity_std: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,6 +343,7 @@ def _compute_evenness_metrics(
     clusters: list[OnsetCluster],
     notes: list,
     cfg: AnalysisConfig,
+    alignment: ScoreAlignment | None = None,
 ) -> EvennessMetrics:
     iois = np.asarray([i for i in compute_iois(clusters) if i > 1e-6], dtype=float)
     if iois.size > 0:
@@ -358,18 +361,34 @@ def _compute_evenness_metrics(
             if np.mean(iois[i : i + w]) > 0
         ) if iois.size >= 2 else ioi_cv
 
-        # Pause-filtered IOI CV: exclude inter-phrase pauses exceeding pause_multiplier * median.
+        # Pause-filtered IOI CV: exclude inter-phrase pauses exceeding pause_multiplier * median,
+        # and evaluate sliding windows within contiguous non-pause segments so pauses aren't stitched.
         pause_cutoff = ioi_median * cfg.ioi_pause_multiplier
         filtered = iois[iois <= pause_cutoff]
         pause_count = int(iois.size - filtered.size)
         if filtered.size >= 2 and np.mean(filtered) > 0:
             ioi_filtered_cv = float(np.std(filtered) / np.mean(filtered))
-            wf = max(2, min(cfg.evenness_window_notes, filtered.size))
-            worst_filtered_ioi_cv = max(
-                float(np.std(filtered[i : i + wf]) / np.mean(filtered[i : i + wf]))
-                for i in range(filtered.size - wf + 1)
-                if np.mean(filtered[i : i + wf]) > 0
-            )
+            segments: list[list[float]] = []
+            cur_seg: list[float] = []
+            for v in iois.tolist():
+                if v <= pause_cutoff:
+                    cur_seg.append(v)
+                elif cur_seg:
+                    segments.append(cur_seg)
+                    cur_seg = []
+            if cur_seg:
+                segments.append(cur_seg)
+            seg_cvs: list[float] = []
+            for seg in segments:
+                if len(seg) < 2:
+                    continue
+                arr = np.asarray(seg, dtype=float)
+                wf = max(2, min(cfg.evenness_window_notes, arr.size))
+                for i in range(arr.size - wf + 1):
+                    win_mean = float(np.mean(arr[i : i + wf]))
+                    if win_mean > 0:
+                        seg_cvs.append(float(np.std(arr[i : i + wf]) / win_mean))
+            worst_filtered_ioi_cv = max(seg_cvs) if seg_cvs else ioi_filtered_cv
         else:
             ioi_filtered_cv = ioi_cv
             worst_filtered_ioi_cv = worst_ioi_cv
@@ -391,6 +410,18 @@ def _compute_evenness_metrics(
     else:
         vel_mean = vel_std = vel_cv = worst_vel_std = 0.0
 
+    # Per-hand velocity evenness prevents expressive RH-over-LH voicing from firing false warnings.
+    rh_vels: list[int] = []
+    lh_vels: list[int] = []
+    if alignment is not None and alignment.has_track_hands:
+        rh_vels = [a.perf_velocity for a in alignment.aligned_notes if a.hand == "RH" and a.perf_velocity is not None]
+        lh_vels = [a.perf_velocity for a in alignment.aligned_notes if a.hand == "LH" and a.perf_velocity is not None]
+    else:
+        rh_vels = [n.velocity for n in notes if n.pitch >= cfg.split_pitch]
+        lh_vels = [n.velocity for n in notes if n.pitch < cfg.split_pitch]
+    rh_vel_std = float(np.std(rh_vels)) if len(rh_vels) >= 2 else None
+    lh_vel_std = float(np.std(lh_vels)) if len(lh_vels) >= 2 else None
+
     return EvennessMetrics(
         ioi_mean_s=ioi_mean,
         ioi_std_s=ioi_std,
@@ -406,6 +437,8 @@ def _compute_evenness_metrics(
         ioi_filtered_cv=ioi_filtered_cv,
         worst_window_filtered_ioi_cv=worst_filtered_ioi_cv,
         ioi_pause_count=pause_count,
+        rh_velocity_std=rh_vel_std,
+        lh_velocity_std=lh_vel_std,
     )
 
 
@@ -473,6 +506,7 @@ def _compute_balance_metrics(
 def _compute_chord_metrics(
     clusters: list[OnsetCluster],
     cfg: AnalysisConfig,
+    alignment: ScoreAlignment | None = None,
 ) -> ChordMetrics:
     chords = [c for c in clusters if c.is_chord]
     if not chords:
@@ -488,6 +522,13 @@ def _compute_chord_metrics(
             sloppy_chords=[],
         )
 
+    # Index matched performed onset -> score onset so sequential ornaments aren't flagged as sloppy chords.
+    perf_to_score_onset: dict[tuple[int, int], float] = {}
+    if alignment is not None:
+        for a in alignment.aligned_notes:
+            if a.status == "matched" and a.perf_pitch is not None and a.perf_onset_s is not None and a.score_onset_s is not None:
+                perf_to_score_onset[(a.perf_pitch, int(round(a.perf_onset_s * 1000.0)))] = a.score_onset_s
+
     spreads = [c.spread_ms for c in chords]
     tight_count = 0
     acceptable_count = 0
@@ -496,9 +537,17 @@ def _compute_chord_metrics(
     sloppy_chords: list[ChordIssue] = []
 
     for c in chords:
-        if c.is_wide_roll:
-            wide_roll_count += 1
-        elif c.spread_ms > cfg.sloppy_chord_ms:
+        # Check if score says these notes were actually sequential (e.g. fast ornament/arpeggio).
+        if perf_to_score_onset:
+            matched_score_onsets = [
+                perf_to_score_onset.get((n.pitch, int(round(n.onset_s * 1000.0))))
+                for n in c.notes
+            ]
+            valid_onsets = [t for t in matched_score_onsets if t is not None]
+            if len(valid_onsets) >= 2 and (max(valid_onsets) - min(valid_onsets)) > 0.06:
+                continue
+
+        if c.spread_ms > cfg.sloppy_chord_ms and (not c.is_wide_roll or cfg.sloppy_chord_ms >= cfg.wide_roll_ms):
             sloppy_count += 1
             sloppy_chords.append(
                 ChordIssue(
@@ -508,6 +557,8 @@ def _compute_chord_metrics(
                     pitches=list(c.pitches),
                 )
             )
+        elif c.is_wide_roll:
+            wide_roll_count += 1
         elif c.spread_ms <= cfg.tight_chord_ms:
             tight_count += 1
         else:
@@ -552,16 +603,23 @@ def _compute_pedal_metrics(
 
         anchor = inside[0]
         anchor_pcs = {n.pitch % 12 for n in anchor.notes}
-        anchor_bass_pc = min(anchor.notes, key=lambda n: n.pitch).pitch % 12
+        anchor_bass_pitch = min(n.pitch for n in anchor.notes)
+        anchor_bass_pc = anchor_bass_pitch % 12
+        held_pcs = set(anchor_pcs)
 
         for cand in inside[1:]:
             overlap_s = pedal.release_s - cand.onset_s
             if overlap_s < cfg.pedal_bleed_min_overlap_s:
                 continue
             cand_pcs = {n.pitch % 12 for n in cand.notes}
-            cand_bass_pc = min(cand.notes, key=lambda n: n.pitch).pitch % 12
-            new_pcs = sorted(cand_pcs - anchor_pcs)
-            if cand_bass_pc != anchor_bass_pc and len(new_pcs) >= cfg.pedal_bleed_min_new_pcs:
+            cand_bass_pitch = min(n.pitch for n in cand.notes)
+            cand_bass_pc = cand_bass_pitch % 12
+            new_pcs = sorted(cand_pcs - held_pcs)
+            # Distinguish true harmonic bass shifts (e.g. C3->G2 or C3->A2) from broken-chord /
+            # Alberti accompaniment figures where upper voices oscillate above the held bass tone.
+            is_bass_shift = cand_bass_pc != anchor_bass_pc and cand_bass_pitch <= anchor_bass_pitch + 2
+            new_bass_harmony = is_bass_shift and (cand_bass_pc not in held_pcs)
+            if is_bass_shift and (len(new_pcs) >= cfg.pedal_bleed_min_new_pcs or (new_bass_harmony and len(new_pcs) >= 1)):
                 bleed_events.append(
                     PedalBleedEvent(
                         pedal_onset_s=pedal.onset_s,
@@ -577,7 +635,11 @@ def _compute_pedal_metrics(
                 # inside the same long pedal hold are also reported.
                 anchor = cand
                 anchor_pcs = cand_pcs
+                anchor_bass_pitch = cand_bass_pitch
                 anchor_bass_pc = cand_bass_pc
+                held_pcs = set(cand_pcs)
+            else:
+                held_pcs.update(cand_pcs)
 
     total_soft_s = sum(p.duration_s for p in parsed.soft_pedals)
     soft_coverage_pct = (
@@ -632,12 +694,40 @@ def _compute_score_summary(
                     else:
                         bar_bpms[m_num] = score.baseline_bpm * (cov_ref_dur / perf_dur)
 
+    # Per-bar score-notated BPM so intentional score tempo changes (e.g. 120->60->120)
+    # are never misclassified as rush/drag when target_bpm is None.
+    score_bar_bpms: dict[int, float] = {}
+    for m_num, s0, s1 in score.measure_bounds_s:
+        ref_dur = s1 - s0
+        if ref_dur > 0.05:
+            qbeats = score.measure_quarter_beats.get(m_num)
+            if qbeats is not None and qbeats > 0:
+                score_bar_bpms[m_num] = (qbeats / ref_dur) * 60.0
+            else:
+                score_bar_bpms[m_num] = score.baseline_bpm
+
+    pace_scale = 1.0
+    use_score_tempo_map = False
+    if cfg.target_bpm is None and bar_bpms:
+        ratios = [
+            bar_bpms[m] / score_bar_bpms[m]
+            for m in bar_bpms
+            if m in score_bar_bpms and score_bar_bpms[m] > 0
+        ]
+        bpms_vals = list(bar_bpms.values())
+        if len(ratios) >= 2 and np.mean(ratios) > 0 and np.mean(bpms_vals) > 0:
+            ratio_cv = float(np.std(ratios) / np.mean(ratios))
+            bpm_cv = float(np.std(bpms_vals) / np.mean(bpms_vals))
+            if ratio_cv < bpm_cv:
+                use_score_tempo_map = True
+                pace_scale = float(np.median(ratios))
+
     if cfg.target_bpm is not None:
-        ref_pace_bpm = float(cfg.target_bpm)
+        fallback_ref_bpm = float(cfg.target_bpm)
     elif bar_bpms:
-        ref_pace_bpm = float(np.median(list(bar_bpms.values())))
+        fallback_ref_bpm = float(np.median(list(bar_bpms.values())))
     else:
-        ref_pace_bpm = (
+        fallback_ref_bpm = (
             score.baseline_bpm / alignment.tempo_ratio
             if alignment.tempo_ratio > 1e-3
             else score.baseline_bpm
@@ -652,6 +742,12 @@ def _compute_score_summary(
         extra = [a for a in items if a.status == "extra"]
 
         bar_bpm = bar_bpms.get(m_num)
+        if cfg.target_bpm is not None:
+            ref_pace_bpm = float(cfg.target_bpm)
+        elif use_score_tempo_map and m_num in score_bar_bpms and score_bar_bpms[m_num] > 0:
+            ref_pace_bpm = score_bar_bpms[m_num] * pace_scale
+        else:
+            ref_pace_bpm = fallback_ref_bpm
         bpm_delta_pct = (
             ((bar_bpm - ref_pace_bpm) / ref_pace_bpm) * 100.0
             if bar_bpm is not None and ref_pace_bpm > 0
@@ -664,8 +760,27 @@ def _compute_score_summary(
         global_drifts = [a.global_drift_ms for a in matched if a.global_drift_ms is not None]
         mean_global_drift_ms = float(np.mean(global_drifts)) if global_drifts else None
 
+        # Evaluate per-hand velocity std when both hands are present (using track hands
+        # when available, or split_pitch fallback) so expressive voicing isn't penalized.
+        rh_pvels = [
+            a.perf_velocity
+            for a in items
+            if a.perf_velocity is not None
+            and (a.hand == "RH" or (a.hand is None and a.perf_pitch is not None and a.perf_pitch >= cfg.split_pitch))
+        ]
+        lh_pvels = [
+            a.perf_velocity
+            for a in items
+            if a.perf_velocity is not None
+            and (a.hand == "LH" or (a.hand is None and a.perf_pitch is not None and a.perf_pitch < cfg.split_pitch))
+        ]
         played_vels = [a.perf_velocity for a in items if a.perf_velocity is not None]
-        vel_std = float(np.std(played_vels)) if len(played_vels) >= 2 else None
+        if len(rh_pvels) >= 2 and len(lh_pvels) >= 2:
+            vel_std: float | None = max(float(np.std(rh_pvels)), float(np.std(lh_pvels)))
+        elif len(played_vels) >= 2:
+            vel_std = float(np.std(played_vels))
+        else:
+            vel_std = None
 
         score_val = 0.0
         reasons: list[str] = []
@@ -690,7 +805,12 @@ def _compute_score_summary(
 
         if extra:
             score_val += len(extra) * w.extra_note
-            reasons.append(f"{len(extra)} extra")
+            examples = ", ".join(
+                pitch_name(a.perf_pitch)
+                for a in extra[:3]
+                if a.perf_pitch is not None
+            )
+            reasons.append(f"{len(extra)} extra ({examples})" if examples else f"{len(extra)} extra")
 
         if bpm_delta_pct is not None and abs(bpm_delta_pct) > w.timing_deadband_pct:
             excess_pct = abs(bpm_delta_pct) - w.timing_deadband_pct
@@ -764,28 +884,45 @@ def _build_observations(
     obs: list[str] = []
 
     if score_summary is not None and score_summary.problem_bars:
-        top = score_summary.problem_bars[0]
-        obs.append(
-            f"Top problem bar: m.{top.measure} (score {top.problem_score:.2f}: "
-            f"{'; '.join(top.reasons)})"
-        )
+        for rank, top in enumerate(score_summary.problem_bars[:3]):
+            label = "Top problem bar" if rank == 0 else f"Problem bar #{rank + 1}"
+            obs.append(
+                f"{label}: m.{top.measure} (score {top.problem_score:.2f}: "
+                f"{'; '.join(top.reasons)})"
+            )
 
-    for win in tempo.deviation_windows:
-        sign = "+" if win.delta_pct >= 0 else ""
-        obs.append(
-            f"Tempo {win.kind}: {win.bpm:.1f} BPM ({sign}{win.delta_pct:.1f}% vs "
-            f"{tempo.baseline_bpm:.1f} BPM {tempo.baseline_source}) at "
-            f"{win.start_s:.2f}s-{win.end_s:.2f}s"
-        )
+    # Suppress score-free fixed-subdivision IOI rush/evenness alerts when score-aligned
+    # (mixed rhythms and trills produce false alarms without score context).
+    if score_summary is None:
+        for win in tempo.deviation_windows:
+            sign = "+" if win.delta_pct >= 0 else ""
+            obs.append(
+                f"Tempo {win.kind}: {win.bpm:.1f} BPM ({sign}{win.delta_pct:.1f}% vs "
+                f"{tempo.baseline_bpm:.1f} BPM {tempo.baseline_source}) at "
+                f"{win.start_s:.2f}s-{win.end_s:.2f}s"
+            )
 
-    if evenness.worst_window_velocity_std >= cfg.velocity_evenness_threshold_std:
-        obs.append(
-            f"Velocity unevenness: std {evenness.velocity_std:.1f} overall "
-            f"(worst window {evenness.worst_window_velocity_std:.1f}, "
-            f"threshold {cfg.velocity_evenness_threshold_std:.1f})"
-        )
+    has_per_hand_vel = evenness.rh_velocity_std is not None and evenness.lh_velocity_std is not None
+    vel_check = (
+        max(evenness.rh_velocity_std, evenness.lh_velocity_std)
+        if has_per_hand_vel and evenness.rh_velocity_std is not None and evenness.lh_velocity_std is not None
+        else evenness.worst_window_velocity_std
+    )
+    if vel_check >= cfg.velocity_evenness_threshold_std:
+        if has_per_hand_vel:
+            obs.append(
+                f"Velocity unevenness: std {evenness.velocity_std:.1f} overall "
+                f"(RH {evenness.rh_velocity_std:.1f}, LH {evenness.lh_velocity_std:.1f}, "
+                f"threshold {cfg.velocity_evenness_threshold_std:.1f})"
+            )
+        else:
+            obs.append(
+                f"Velocity unevenness: std {evenness.velocity_std:.1f} overall "
+                f"(worst window {evenness.worst_window_velocity_std:.1f}, "
+                f"threshold {cfg.velocity_evenness_threshold_std:.1f})"
+            )
 
-    if evenness.worst_window_filtered_ioi_cv >= cfg.ioi_evenness_threshold_cv:
+    if score_summary is None and evenness.worst_window_filtered_ioi_cv >= cfg.ioi_evenness_threshold_cv:
         pause_note = (
             f" (excl. {evenness.ioi_pause_count} pauses; raw CV {evenness.ioi_cv * 100:.1f}%)"
             if evenness.ioi_pause_count > 0
@@ -892,9 +1029,9 @@ def analyze_midi(
         score_summary = _compute_score_summary(alignment, score, cfg)
 
     tempo = _compute_tempo_metrics(clusters, cfg)
-    evenness = _compute_evenness_metrics(clusters, parsed.notes, cfg)
+    evenness = _compute_evenness_metrics(clusters, parsed.notes, cfg, alignment=alignment)
     balance = _compute_balance_metrics(parsed.notes, cfg, alignment=alignment)
-    chords = _compute_chord_metrics(clusters, cfg)
+    chords = _compute_chord_metrics(clusters, cfg, alignment=alignment)
     pedal = _compute_pedal_metrics(parsed, clusters, cfg)
     observations = _build_observations(
         tempo, evenness, balance, chords, pedal, cfg, score_summary=score_summary

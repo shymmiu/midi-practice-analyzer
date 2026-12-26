@@ -160,3 +160,114 @@ def test_ioi_evenness_robust_to_inter_phrase_pauses(tmp_path: Path) -> None:
     assert report.evenness.ioi_filtered_cv < 0.02  # pause-filtered CV is steady
     assert not any("Timing unevenness" in obs for obs in report.observations)
 
+
+def test_voiced_melody_does_not_penalize_velocity_evenness(tmp_path: Path) -> None:
+    import mido
+    from midi_practice_analyzer.align import load_reference_score
+
+    mid = mido.MidiFile(ticks_per_beat=500)
+    trk = mido.MidiTrack()
+    trk.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    trk.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    raw: list[tuple[int, mido.BaseMessage]] = []
+    for i in range(16):
+        st = i * 500
+        # LH steady at 60, RH steady at 90 (pooled std = 15.0, per-hand std = 0.0)
+        raw.append((st, mido.Message("note_on", note=48, velocity=60)))
+        raw.append((st + 400, mido.Message("note_off", note=48, velocity=0)))
+        raw.append((st, mido.Message("note_on", note=72 + (i % 4), velocity=90)))
+        raw.append((st + 400, mido.Message("note_off", note=72 + (i % 4), velocity=0)))
+    raw.sort(key=lambda item: (item[0], 0 if item[1].type == "note_off" else 1))
+    last = 0
+    for tick, msg in raw:
+        trk.append(msg.copy(time=tick - last))
+        last = tick
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    p = tmp_path / "voiced.mid"
+    mid.save(str(p))
+
+    report = analyze_midi(parse_midi(p), score=load_reference_score(p))
+    assert not any("Velocity unevenness" in obs for obs in report.observations)
+    assert report.score_alignment is not None
+    assert report.score_alignment.problem_bars == []
+
+
+def test_score_tempo_changes_and_mixed_rhythms_no_false_alarms(tmp_path: Path) -> None:
+    import mido
+    from midi_practice_analyzer.align import load_reference_score
+
+    mid = mido.MidiFile(ticks_per_beat=500)
+    trk = mido.MidiTrack()
+    raw: list[tuple[int, mido.BaseMessage]] = [
+        (0, mido.MetaMessage("time_signature", numerator=4, denominator=4)),
+        (0, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120))),
+        (2000, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(60))),
+        (6000, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(120))),
+    ]
+    # m.1: quarters (4 notes), m.2-3: eighths (16 notes), m.4: quarters (4 notes)
+    tick = 0
+    for step in [500] * 4 + [250] * 16 + [500] * 4:
+        raw.append((tick, mido.Message("note_on", note=60 + ((tick // 250) % 7), velocity=76)))
+        raw.append((tick + int(step * 0.8), mido.Message("note_off", note=60 + ((tick // 250) % 7), velocity=0)))
+        tick += step
+    raw.sort(key=lambda item: (item[0], 0 if item[1].is_meta else (1 if item[1].type == "note_off" else 2)))
+    last = 0
+    for tk, msg in raw:
+        trk.append(msg.copy(time=tk - last))
+        last = tk
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    p = tmp_path / "tempo_change.mid"
+    mid.save(str(p))
+
+    report = analyze_midi(parse_midi(p), score=load_reference_score(p), excerpt=False)
+    assert report.score_alignment is not None
+    for b in report.score_alignment.bar_stats:
+        assert b.bpm_delta_pct is not None and abs(b.bpm_delta_pct) < 5.0
+    assert not any("Tempo rush" in obs or "Tempo drag" in obs for obs in report.observations)
+    assert not any("Timing unevenness" in obs for obs in report.observations)
+
+
+def test_pedal_bleed_alberti_clean_and_cmaj_amin_caught(tmp_path: Path) -> None:
+    import mido
+
+    def _save(name: str, events: list[tuple[int, mido.BaseMessage]]) -> Path:
+        mid = mido.MidiFile(ticks_per_beat=500)
+        trk = mido.MidiTrack()
+        trk.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+        events.sort(key=lambda item: (item[0], 0 if item[1].type == "note_off" else 1))
+        last = 0
+        for tk, msg in events:
+            trk.append(msg.copy(time=tk - last))
+            last = tk
+        trk.append(mido.MetaMessage("end_of_track", time=0))
+        mid.tracks.append(trk)
+        out = tmp_path / name
+        mid.save(str(out))
+        return out
+
+    # Clean Alberti bass under one C-major pedal -> 0 bleed events.
+    alberti_ev = [(0, mido.Message("control_change", control=64, value=127))]
+    for idx, p in enumerate([48, 55, 52, 55, 48, 55, 52, 55]):
+        st = idx * 250
+        alberti_ev.append((st, mido.Message("note_on", note=p, velocity=72)))
+        alberti_ev.append((st + 200, mido.Message("note_off", note=p, velocity=0)))
+    alberti_ev.append((2000, mido.Message("control_change", control=64, value=0)))
+    rep_alb = analyze_midi(parse_midi(_save("alberti.mid", alberti_ev)))
+    assert rep_alb.pedal.bleed_events == []
+
+    # C major (C3, E4, G4) -> A minor (A2, E4, C5) held together 1.5s -> 1 bleed event.
+    cm_am_ev = [(0, mido.Message("control_change", control=64, value=127))]
+    for p in (48, 64, 67):
+        cm_am_ev.append((0, mido.Message("note_on", note=p, velocity=75)))
+        cm_am_ev.append((450, mido.Message("note_off", note=p, velocity=0)))
+    for p in (45, 64, 72):
+        cm_am_ev.append((500, mido.Message("note_on", note=p, velocity=75)))
+        cm_am_ev.append((1950, mido.Message("note_off", note=p, velocity=0)))
+    cm_am_ev.append((2000, mido.Message("control_change", control=64, value=0)))
+    rep_bleed = analyze_midi(parse_midi(_save("cm_am.mid", cm_am_ev)))
+    assert len(rep_bleed.pedal.bleed_events) == 1
+    assert rep_bleed.pedal.bleed_events[0].prev_bass_pc == 0
+    assert rep_bleed.pedal.bleed_events[0].new_bass_pc == 9
+

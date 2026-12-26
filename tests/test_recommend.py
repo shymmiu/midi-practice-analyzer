@@ -83,3 +83,27 @@ def test_serve_visualizer_recommend_endpoint_helper(tmp_path: Path) -> None:
     )
     assert res["recommendations"][0]["name"] == "bwv866.mid"
     assert res["recommendations"][0]["confidence_pct"] > 80.0
+
+
+def test_recommend_register_awareness_recursive_and_top_k_zero(tmp_path: Path) -> None:
+    sub = tmp_path / "bach"
+    sub.mkdir()
+    melody = [48, 52, 55, 60, 59, 55, 52, 48, 53, 57, 60, 57]
+    _write_melody(sub / "orig.mid", melody)
+    found = discover_reference_scores([tmp_path])
+    assert [p.name for p in found] == ["orig.mid"]
+
+    # Same octave matches >85%; transposed +12 semitones scores far lower (<50%).
+    same_oct = _write_melody(tmp_path / "take_same.mid", melody[:8])
+    up_oct = _write_melody(tmp_path / "take_oct.mid", [p + 12 for p in melody[:8]])
+    lib = ReferenceLibrary([tmp_path])
+    assert lib.recommend(parse_midi(same_oct), top_k=0) == []
+    r_same = lib.recommend(parse_midi(same_oct), top_k=1)
+    r_oct = lib.recommend(parse_midi(up_oct), top_k=1)
+    assert r_same[0].confidence_pct > 85.0
+    assert r_oct[0].confidence_pct < 50.0
+
+    # Mid-piece excerpt (starting late in the score) gets no open_sim penalty.
+    mid_excerpt = _write_melody(tmp_path / "take_mid.mid", melody[4:])
+    r_mid = lib.recommend(parse_midi(mid_excerpt), top_k=1)
+    assert r_mid[0].confidence_pct > 85.0

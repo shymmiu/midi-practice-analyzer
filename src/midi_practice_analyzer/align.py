@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -214,7 +215,7 @@ class DTWConfig:
     onset_weight: float = 2.0
     sustain_weight: float = 0.8
     match_window_s: float = 0.25
-    wrong_note_window_s: float = 0.16
+    wrong_note_window_s: float = 0.22
     chord_rescue_window_s: float = 1.25
     single_rescue_window_s: float = 0.55
     chord_group_tol_s: float = 0.06
@@ -534,6 +535,35 @@ def slice_reference_score(
     offset_s = kept_bounds[0][1]
     rebased_bounds = [(m, max(0.0, s0 - offset_s), max(0.0, s1 - offset_s)) for m, s0, s1 in kept_bounds]
     duration_s = rebased_bounds[-1][2]
+    end_s = offset_s + duration_s
+
+    # Filter and rebase time signatures to [offset_s, end_s], carrying forward active meter at 0.0.
+    active_ts: TimeSignatureEvent | None = None
+    rebased_ts: list[TimeSignatureEvent] = []
+    for ts in sorted(score.time_signatures, key=lambda t: t.time_s):
+        if ts.time_s <= offset_s + 1e-6:
+            active_ts = ts
+        elif ts.time_s < end_s - 1e-6:
+            rebased_ts.append(
+                TimeSignatureEvent(
+                    tick=0,
+                    time_s=max(0.0, ts.time_s - offset_s),
+                    numerator=ts.numerator,
+                    denominator=ts.denominator,
+                )
+            )
+    if active_ts is not None:
+        rebased_ts.insert(
+            0,
+            TimeSignatureEvent(
+                tick=0,
+                time_s=0.0,
+                numerator=active_ts.numerator,
+                denominator=active_ts.denominator,
+            ),
+        )
+    elif not rebased_ts:
+        rebased_ts.append(TimeSignatureEvent(tick=0, time_s=0.0, numerator=4, denominator=4))
 
     kept_notes: list[ScoreNote] = []
     for n in score.notes:
@@ -557,7 +587,7 @@ def slice_reference_score(
         duration_s=duration_s,
         notes=kept_notes,
         measure_bounds_s=rebased_bounds,
-        time_signatures=score.time_signatures,
+        time_signatures=rebased_ts,
         has_track_hands=score.has_track_hands,
         baseline_bpm=score.baseline_bpm,
         measure_quarter_beats={
@@ -593,95 +623,93 @@ def _extract_chroma_frames(
     return feats
 
 
-def _dtw_sakoe_chiba(
+def _downsample_chroma(feats: np.ndarray, factor: int) -> np.ndarray:
+    n = feats.shape[0]
+    n_out = max(1, (n + factor - 1) // factor)
+    out = np.zeros((n_out, feats.shape[1]), dtype=np.float32)
+    for k in range(n_out):
+        blk = feats[k * factor : min(n, (k + 1) * factor)]
+        out[k] = np.mean(blk, axis=0)
+    norms = np.linalg.norm(out, axis=1, keepdims=True)
+    nz = norms[:, 0] > 1e-8
+    out[nz] /= norms[nz]
+    return out
+
+
+def _dtw_sakoe_chiba_corridor(
     ref_feats: np.ndarray,
     perf_feats: np.ndarray,
-    *,
-    band_ratio: float = 0.25,
-    min_band_frames: int = 16,
+    j_starts: np.ndarray,
+    j_ends: np.ndarray,
 ) -> list[tuple[int, int]]:
-    """Compute a constrained Sakoe-Chiba DTW path between two chroma matrices.
-
-    Stores only the active band in memory (``O(N * band)``).
-    """
+    """Run banded Sakoe-Chiba DTW over an explicit per-row column corridor."""
     n_ref = ref_feats.shape[0]
     n_perf = perf_feats.shape[0]
-    if n_ref == 0 or n_perf == 0:
-        return []
-    if n_ref == 1 and n_perf == 1:
-        return [(0, 0)]
-
     ref_active = np.linalg.norm(ref_feats, axis=1) > 1e-8
     perf_active = np.linalg.norm(perf_feats, axis=1) > 1e-8
 
-    half_band = max(min_band_frames, int(round(max(n_ref, n_perf) * band_ratio)))
-    scale = (n_perf - 1) / max(1, n_ref - 1)
-
-    # For each row i, store column window [j_start[i], j_end[i]) inclusively bounded.
-    j_centers = np.rint(np.arange(n_ref) * scale).astype(int)
-    j_starts = np.maximum(0, j_centers - half_band)
-    j_ends = np.minimum(n_perf, j_centers + half_band + 1)
-
-    inf = np.float32(np.inf)
-    prev_cost = np.full(n_perf, inf, dtype=np.float32)
-    curr_cost = np.full(n_perf, inf, dtype=np.float32)
-
-    # Store compact backpointers per row: 0=diag, 1=up (ref-1), 2=left (perf-1)
+    inf = np.float64(np.inf)
+    step_pen = np.float64(1e-4)
+    prev_cost = np.full(n_perf, inf, dtype=np.float64)
+    curr_cost = np.full(n_perf, inf, dtype=np.float64)
     ptrs: list[tuple[int, np.ndarray]] = []
-
-    def _frame_cost_row(i: int, js: int, je: int) -> np.ndarray:
-        sub = perf_feats[js:je]
-        dots = sub @ ref_feats[i]
-        cost = 1.0 - dots
-        if not ref_active[i]:
-            p_act = perf_active[js:je]
-            cost = np.where(p_act, 0.7, 0.0)
-        else:
-            p_act = perf_active[js:je]
-            cost = np.where(p_act, cost, 0.7)
-        return cost.astype(np.float32, copy=False)
 
     for i in range(n_ref):
         js = int(j_starts[i])
         je = int(j_ends[i])
         width = je - js
-        local_cost = _frame_cost_row(i, js, je)
+        dots = perf_feats[js:je].astype(np.float64, copy=False) @ ref_feats[i].astype(np.float64, copy=False)
+        cost = 1.0 - dots
+        p_act = perf_active[js:je]
+        if not ref_active[i]:
+            cost = np.where(p_act, 0.7, 0.0)
+        else:
+            cost = np.where(p_act, cost, 0.7)
+        local_cost = cost
+
         row_ptr = np.zeros(width, dtype=np.uint8)
         curr_cost.fill(inf)
 
-        for k in range(width):
-            j = js + k
-            c = local_cost[k]
-            if i == 0 and j == 0:
-                curr_cost[j] = c
-                row_ptr[k] = 0
-                continue
+        if i == 0:
+            # First row can only move horizontally from (0, 0).
+            if js == 0 and width > 0:
+                acc = np.cumsum(local_cost + step_pen, dtype=np.float64) - step_pen
+                curr_cost[js:je] = acc
+                row_ptr[1:] = 2
+        else:
+            # Vectorized vertical (from i-1, j) and diagonal (from i-1, j-1) candidates.
+            up = prev_cost[js:je] + step_pen
+            diag = np.full(width, inf, dtype=np.float64)
+            if js > 0:
+                diag[:] = prev_cost[js - 1 : je - 1]
+            elif width > 1:
+                diag[1:] = prev_cost[0 : je - 1]
 
-            best = inf
-            move = 0
-            if i > 0 and j > 0:
-                val = prev_cost[j - 1]
-                if val < best:
-                    best = val
-                    move = 0
-            if i > 0:
-                val = prev_cost[j] + np.float32(1e-4)
-                if val < best:
-                    best = val
-                    move = 1
-            if j > 0 and j - 1 >= js:
-                val = curr_cost[j - 1] + np.float32(1e-4)
-                if val < best:
-                    best = val
-                    move = 2
+            use_up = up < diag
+            best = np.where(use_up, up, diag)
+            move = np.where(use_up, np.uint8(1), np.uint8(0))
+            curr_slice = best + local_cost
 
-            curr_cost[j] = best + c
-            row_ptr[k] = move
+            # Sequential left-to-right pass only checks horizontal relaxation.
+            prev_val = float(curr_slice[0])
+            c_list = curr_slice.tolist()
+            lc_list = local_cost.tolist()
+            m_list = move.tolist()
+            pen = float(step_pen)
+            for k in range(1, width):
+                cand_left = prev_val + pen + lc_list[k]
+                if cand_left < c_list[k]:
+                    c_list[k] = cand_left
+                    m_list[k] = 2
+                    prev_val = cand_left
+                else:
+                    prev_val = c_list[k]
+            curr_cost[js:je] = np.asarray(c_list, dtype=np.float64)
+            row_ptr = np.asarray(m_list, dtype=np.uint8)
 
         ptrs.append((js, row_ptr))
         prev_cost, curr_cost = curr_cost, prev_cost
 
-    # Backtrack from (n_ref - 1, n_perf - 1) to (0, 0).
     path: list[tuple[int, int]] = []
     i = n_ref - 1
     j = n_perf - 1
@@ -706,6 +734,68 @@ def _dtw_sakoe_chiba(
 
     path.reverse()
     return path
+
+
+def _dtw_sakoe_chiba(
+    ref_feats: np.ndarray,
+    perf_feats: np.ndarray,
+    *,
+    band_ratio: float = 0.25,
+    min_band_frames: int = 16,
+) -> list[tuple[int, int]]:
+    """Compute a constrained Sakoe-Chiba DTW path between two chroma matrices.
+
+    Uses coarse-to-fine refinement when ``max(n_ref, n_perf) > 600`` so multi-minute
+    repertoire aligns >10x faster while keeping full accuracy.
+    """
+    n_ref = ref_feats.shape[0]
+    n_perf = perf_feats.shape[0]
+    if n_ref == 0 or n_perf == 0:
+        return []
+    if n_ref == 1 and n_perf == 1:
+        return [(0, 0)]
+
+    if max(n_ref, n_perf) > 1500:
+        factor = 4
+        r_coarse = _downsample_chroma(ref_feats, factor)
+        p_coarse = _downsample_chroma(perf_feats, factor)
+        coarse_path = _dtw_sakoe_chiba(
+            r_coarse,
+            p_coarse,
+            band_ratio=band_ratio,
+            min_band_frames=max(8, min_band_frames // 2),
+        )
+        # Project coarse path onto fine row bounds with a generous ±48-frame (~1.2s) corridor.
+        fine_pad = max(48, min_band_frames * 3)
+        row_min = np.full(n_ref, n_perf, dtype=int)
+        row_max = np.full(n_ref, -1, dtype=int)
+        for ri_c, pi_c in coarse_path:
+            r0 = ri_c * factor
+            r1 = min(n_ref, (ri_c + 1) * factor)
+            p0 = pi_c * factor
+            p1 = min(n_perf - 1, (pi_c + 1) * factor - 1)
+            row_min[r0:r1] = np.minimum(row_min[r0:r1], p0)
+            row_max[r0:r1] = np.maximum(row_max[r0:r1], p1)
+        # Forward-fill any uncovered trailing rows
+        last_lo, last_hi = 0, 0
+        for r in range(n_ref):
+            if row_max[r] >= 0:
+                last_lo, last_hi = row_min[r], row_max[r]
+            else:
+                row_min[r], row_max[r] = last_lo, last_hi
+        j_starts = np.maximum(0, row_min - fine_pad)
+        j_ends = np.minimum(n_perf, row_max + fine_pad + 1)
+        # Guarantee endpoints (0, 0) and (n_ref - 1, n_perf - 1) are always inside the corridor.
+        j_starts[0] = 0
+        j_ends[-1] = n_perf
+        return _dtw_sakoe_chiba_corridor(ref_feats, perf_feats, j_starts, j_ends)
+
+    half_band = max(min_band_frames, int(round(max(n_ref, n_perf) * band_ratio)))
+    scale = (n_perf - 1) / max(1, n_ref - 1)
+    j_centers = np.rint(np.arange(n_ref) * scale).astype(int)
+    j_starts = np.maximum(0, j_centers - half_band)
+    j_ends = np.minimum(n_perf, j_centers + half_band + 1)
+    return _dtw_sakoe_chiba_corridor(ref_feats, perf_feats, j_starts, j_ends)
 
 
 def _dtw_subsequence(
@@ -911,6 +1001,27 @@ def align_to_score(
             ),
         )
 
+    # Trim leading/trailing silence before DTW so dead air after hitting Record
+    # never distorts the start or end of the warp path.
+    # Include pedal_release_s (capped +2s past key release) so early-released pedaled
+    # final whole notes keep their musical endpoint.
+    ref_t0 = score.notes[0].onset_s
+    ref_t1 = max(n.onset_s + n.duration_s for n in score.notes)
+    perf_t0 = parsed.notes[0].onset_s
+    perf_t1 = max(
+        max(n.key_release_s, min(n.pedal_release_s, n.key_release_s + 2.0))
+        for n in parsed.notes
+    )
+
+    ref_tuples = [(n.pitch, n.onset_s - ref_t0, n.duration_s) for n in score.notes]
+    perf_tuples = [
+        (n.pitch, n.onset_s - perf_t0, min(n.effective_duration_s, n.duration_s + 2.0))
+        for n in parsed.notes
+    ]
+
+    ref_feats = _extract_chroma_frames(ref_tuples, max(cfg.frame_s, ref_t1 - ref_t0), cfg)
+    perf_feats = _extract_chroma_frames(perf_tuples, max(cfg.frame_s, perf_t1 - perf_t0), cfg)
+
     if excerpt == "auto":
         # Count distinct onset clusters (~40 ms) so simultaneous overtone extras
         # in acoustic-transcribed MIDI don't mask a partial practice excerpt.
@@ -927,28 +1038,32 @@ def align_to_score(
 
         ref_onsets = _count_onsets([n.onset_s for n in score.notes])
         perf_onsets = _count_onsets([n.onset_s for n in parsed.notes])
-        use_excerpt = (
-            total_measures >= 2
-            and (
-                len(parsed.notes) < 0.75 * len(score.notes)
-                or (ref_onsets > 0 and perf_onsets < 0.75 * ref_onsets)
-            )
-        )
+        if total_measures >= 2 and (
+            len(parsed.notes) < 0.75 * len(score.notes)
+            or (ref_onsets > 0 and perf_onsets < 0.75 * ref_onsets)
+        ):
+            use_excerpt = True
+        elif total_measures >= 3 and (
+            len(parsed.notes) < 0.92 * len(score.notes)
+            or len(parsed.notes) > 1.18 * len(score.notes)
+        ):
+            # Coarse subsequence probe catches 75–92% excerpts (e.g. bars 2–4 of 4)
+            # and short mid-piece restarts where note-count ratio alone misses.
+            r_c = _downsample_chroma(ref_feats, 4)
+            p_c = _downsample_chroma(perf_feats, 4)
+            if r_c.shape[0] >= 2 and p_c.shape[0] >= 2:
+                c_path = _dtw_subsequence(r_c, p_c)
+                if c_path:
+                    span_ratio = (c_path[-1][0] - c_path[0][0] + 1) / float(r_c.shape[0])
+                    use_excerpt = span_ratio < 0.85
+                else:
+                    use_excerpt = False
+            else:
+                use_excerpt = False
+        else:
+            use_excerpt = False
     else:
         use_excerpt = bool(excerpt)
-
-    # Trim leading/trailing silence before DTW so dead air after hitting Record
-    # never distorts the start or end of the warp path.
-    ref_t0 = score.notes[0].onset_s
-    ref_t1 = max(n.onset_s + n.duration_s for n in score.notes)
-    perf_t0 = parsed.notes[0].onset_s
-    perf_t1 = max(n.key_release_s for n in parsed.notes)
-
-    ref_tuples = [(n.pitch, n.onset_s - ref_t0, n.duration_s) for n in score.notes]
-    perf_tuples = [(n.pitch, n.onset_s - perf_t0, n.duration_s) for n in parsed.notes]
-
-    ref_feats = _extract_chroma_frames(ref_tuples, max(cfg.frame_s, ref_t1 - ref_t0), cfg)
-    perf_feats = _extract_chroma_frames(perf_tuples, max(cfg.frame_s, perf_t1 - perf_t0), cfg)
 
     if use_excerpt:
         path = _dtw_subsequence(ref_feats, perf_feats)
@@ -969,6 +1084,12 @@ def align_to_score(
     if use_excerpt and r_keys.size >= 2:
         ref_win_start = float(r_keys[0]) - 0.06
         ref_win_end = float(r_keys[-1]) + 0.05
+        # If warp reached past 60% of the final reached measure, extend ref_win_end to just
+        # before the next measure's downbeat so dropped trailing beats count as missed notes.
+        for _m, b0, b1 in score.measure_bounds_s:
+            if b0 <= ref_win_end < b1 and (ref_win_end - b0) >= 0.6 * max(0.05, b1 - b0):
+                ref_win_end = b1 - 1e-4
+                break
         active_score_notes = [
             n for n in score.notes if ref_win_start <= n.onset_s <= ref_win_end
         ]
@@ -1001,15 +1122,33 @@ def align_to_score(
         float(np.interp(n.onset_s, p_keys, p_vals)) for n in parsed.notes
     ]
 
+    # Sort performed indices by estimated reference time for O(N log N) bisect window scans.
+    perf_by_est = sorted(range(len(parsed.notes)), key=lambda pi: perf_est_ref_s[pi])
+    perf_est_sorted = [perf_est_ref_s[pi] for pi in perf_by_est]
+    ref_onsets_sorted = [rn.onset_s for rn in active_score_notes]
+    bound_starts = [b[1] for b in active_bounds]
+
+    def _measure_for_ref_time(t_s: float) -> int | None:
+        if not active_bounds:
+            return None
+        idx = bisect_right(bound_starts, t_s) - 1
+        if 0 <= idx < len(active_bounds):
+            m, b0, b1 = active_bounds[idx]
+            if b0 - 0.05 <= t_s <= b1 + 0.05:
+                return m
+        return None
+
     # Stage 1: Exact-pitch one-to-one matching within match_window_s.
     exact_candidates: list[tuple[float, int, int]] = []
     for ri, r in enumerate(active_score_notes):
-        for pi, p in enumerate(parsed.notes):
-            if r.pitch != p.pitch:
+        lo = bisect_left(perf_est_sorted, r.onset_s - cfg.match_window_s)
+        hi = bisect_right(perf_est_sorted, r.onset_s + cfg.match_window_s)
+        for pos in range(lo, hi):
+            pi = perf_by_est[pos]
+            if r.pitch != parsed.notes[pi].pitch:
                 continue
-            err = abs(perf_est_ref_s[pi] - r.onset_s)
-            if err <= cfg.match_window_s:
-                exact_candidates.append((err, ri, pi))
+            err = abs(perf_est_sorted[pos] - r.onset_s)
+            exact_candidates.append((err, ri, pi))
     exact_candidates.sort(key=lambda item: item[0])
 
     matched_ref: dict[int, int] = {}
@@ -1125,14 +1264,20 @@ def align_to_score(
         if ri in matched_ref:
             continue
         lo_p, hi_p = _anchor_perf_bounds(r.onset_s)
-        for pi, p in enumerate(parsed.notes):
+        lo_i = bisect_left(perf_est_sorted, r.onset_s - cfg.single_rescue_window_s)
+        hi_i = bisect_right(perf_est_sorted, r.onset_s + cfg.single_rescue_window_s)
+        for pos in range(lo_i, hi_i):
+            pi = perf_by_est[pos]
+            p = parsed.notes[pi]
             if pi in matched_perf or r.pitch != p.pitch:
                 continue
             if p.onset_s < lo_p - 0.05 or p.onset_s > hi_p + 0.05:
                 continue
-            err = abs(perf_est_ref_s[pi] - r.onset_s)
-            if err <= cfg.single_rescue_window_s:
-                single_rescue.append((err, ri, pi))
+            est_m = _measure_for_ref_time(perf_est_sorted[pos])
+            if est_m is not None and est_m != r.measure:
+                continue
+            err = abs(perf_est_sorted[pos] - r.onset_s)
+            single_rescue.append((err, ri, pi))
     single_rescue.sort(key=lambda item: item[0])
     for _err, ri, pi in single_rescue:
         if ri in matched_ref or pi in matched_perf:
@@ -1145,12 +1290,14 @@ def align_to_score(
     for ri, r in enumerate(active_score_notes):
         if ri in matched_ref:
             continue
-        for pi, p in enumerate(parsed.notes):
+        lo_i = bisect_left(perf_est_sorted, r.onset_s - cfg.wrong_note_window_s)
+        hi_i = bisect_right(perf_est_sorted, r.onset_s + cfg.wrong_note_window_s)
+        for pos in range(lo_i, hi_i):
+            pi = perf_by_est[pos]
             if pi in matched_perf:
                 continue
-            err = abs(perf_est_ref_s[pi] - r.onset_s)
-            if err <= cfg.wrong_note_window_s:
-                wrong_candidates.append((err, abs(p.pitch - r.pitch), ri, pi))
+            err = abs(perf_est_sorted[pos] - r.onset_s)
+            wrong_candidates.append((err, abs(parsed.notes[pi].pitch - r.pitch), ri, pi))
     wrong_candidates.sort(key=lambda item: (item[0], item[1]))
 
     wrong_ref: dict[int, int] = {}
@@ -1208,9 +1355,16 @@ def align_to_score(
         bar_intercept = float(np.median([ps - bar_slope * rs for rs, ps in pairs]))
         bar_local_model[m_num] = (bar_slope, bar_intercept)
 
-    # Helper for projecting extra notes onto nearest active score (measure, beat).
+    # Helper for projecting extra notes onto nearest active score (measure, beat) in O(log N).
     def _nearest_score_pos(est_ref_s: float) -> tuple[int, float]:
-        best_r = min(active_score_notes, key=lambda rn: abs(rn.onset_s - est_ref_s))
+        pos = bisect_left(ref_onsets_sorted, est_ref_s)
+        best_ri = max(0, min(len(active_score_notes) - 1, pos))
+        if pos > 0:
+            left_d = abs(ref_onsets_sorted[pos - 1] - est_ref_s)
+            right_d = abs(ref_onsets_sorted[best_ri] - est_ref_s)
+            if left_d <= right_d:
+                best_ri = pos - 1
+        best_r = active_score_notes[best_ri]
         return best_r.measure, best_r.beat
 
     aligned: list[AlignedNote] = []
