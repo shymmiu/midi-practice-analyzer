@@ -116,3 +116,100 @@ def test_dsp_backend_rejects_non_wav(tmp_path: Path) -> None:
     mp3.write_bytes(b"fake")
     with pytest.raises(ValueError, match=r"\.wav"):
         transcribe_wav_to_midi(mp3, tmp_path / "out.mid", backend="dsp")
+
+
+def _write_float32_wav(path: Path, samples: np.ndarray, sr: int = 44100) -> Path:
+    import struct
+
+    pcm = samples.astype("<f4").tobytes()
+    fmt_chunk = struct.pack("<HHIIHH", 3, 1, sr, sr * 4, 4, 32)
+    header = (
+        b"RIFF"
+        + struct.pack("<I", 4 + 8 + len(fmt_chunk) + 8 + len(pcm))
+        + b"WAVE"
+        + b"fmt "
+        + struct.pack("<I", len(fmt_chunk))
+        + fmt_chunk
+        + b"data"
+        + struct.pack("<I", len(pcm))
+        + pcm
+    )
+    path.write_bytes(header)
+    return path
+
+
+def test_read_ieee_float32_wav_and_corrupt_wav_raises_value_error(tmp_path: Path) -> None:
+    from midi_practice_analyzer.audio import read_wav_mono
+
+    sr = 44100
+    t = np.arange(int(0.5 * sr), dtype=np.float64) / sr
+    sig = 0.5 * np.sin(2.0 * np.pi * 440.0 * t)
+    wav_path = _write_float32_wav(tmp_path / "float32.wav", sig, sr=sr)
+    arr, got_sr = read_wav_mono(wav_path)
+    assert got_sr == sr
+    assert arr.dtype == np.float32
+    assert float(np.max(np.abs(arr))) == pytest.approx(1.0, abs=1e-4)
+
+    bad = tmp_path / "corrupt.wav"
+    bad.write_bytes(b"NOT_A_WAV")
+    with pytest.raises(ValueError):
+        read_wav_mono(bad)
+
+
+def test_transcribe_stretched_treble_and_ff_to_pp_and_octave_chord(tmp_path: Path) -> None:
+    from midi_practice_analyzer.audio import transcribe_audio_dsp
+
+    sr = 44100
+    # C4 + C7 stretched +25 cents (Railsback tuning)
+    t = np.arange(int(0.8 * sr), dtype=np.float64) / sr
+    env = np.minimum(1.0, t / 0.008) * np.exp(-3.0 * t)
+    f_c4 = 440.0 * (2.0 ** ((60 - 69) / 12.0))
+    f_c7_stretched = 440.0 * (2.0 ** ((96 - 69) / 12.0)) * (2.0 ** (25.0 / 1200.0))
+    sig_treble = (0.8 * np.sin(2 * np.pi * f_c4 * t) + 0.7 * np.sin(2 * np.pi * f_c7_stretched * t)) * env
+    notes_treble = transcribe_audio_dsp(sig_treble.astype(np.float32), sr)
+    assert 60 in {n.pitch for n in notes_treble}
+    assert 96 in {n.pitch for n in notes_treble}
+
+    # ff C4 (1.0) followed by pp E4 (0.05)
+    wav_dyn = _synth_piano_wav(
+        tmp_path / "dyn.wav",
+        [(60, 0.10, 0.35, 1.0), (64, 0.65, 0.35, 0.05)],
+    )
+    _, notes_dyn, _ = transcribe_wav_to_midi(wav_dyn, tmp_path / "dyn.mid", backend="dsp")
+    assert {60, 64}.issubset({n.pitch for n in notes_dyn})
+
+    # Octave-doubled chord (C4@1.0, G4@0.9, C5@0.55, E5@0.55) preserves C5
+    wav_oct = _synth_piano_wav(
+        tmp_path / "oct.wav",
+        [
+            (60, 0.15, 0.60, 1.0),
+            (67, 0.15, 0.60, 0.9),
+            (72, 0.15, 0.60, 0.55),
+            (76, 0.15, 0.60, 0.55),
+        ],
+    )
+    _, notes_oct, _ = transcribe_wav_to_midi(wav_oct, tmp_path / "oct.mid", backend="dsp")
+    assert {60, 67, 72, 76}.issubset({n.pitch for n in notes_oct})
+
+
+def test_transcribe_bass_a0_no_smearing() -> None:
+    from midi_practice_analyzer.audio import transcribe_audio_dsp
+
+    sr = 44100
+    t = np.arange(int(1.0 * sr), dtype=np.float64) / sr
+    env = np.minimum(1.0, t / 0.01) * np.exp(-1.5 * t)
+    f_a0 = 27.5
+    pure_a0 = (np.sin(2 * np.pi * f_a0 * t) * env).astype(np.float32)
+    notes = transcribe_audio_dsp(pure_a0, sr)
+    assert [n.pitch for n in notes] == [21]
+
+    harm_a0 = (
+        (
+            0.15 * np.sin(2 * np.pi * f_a0 * t)
+            + 0.80 * np.sin(2 * np.pi * 2 * f_a0 * t)
+            + 0.60 * np.sin(2 * np.pi * 3 * f_a0 * t)
+        )
+        * env
+    ).astype(np.float32)
+    harm_notes = transcribe_audio_dsp(harm_a0, sr)
+    assert 21 in {n.pitch for n in harm_notes}

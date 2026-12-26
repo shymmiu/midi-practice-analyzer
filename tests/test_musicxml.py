@@ -130,3 +130,90 @@ def test_dtw_alignment_against_musicxml_score(tmp_path: Path) -> None:
     report = analyze_midi(parsed, score=score, excerpt=False)
     assert report.balance.source == "score_tracks"
     assert report.balance.lh_minus_rh == pytest.approx(20.0, abs=0.1)
+
+
+def test_musicxml_notations_tied_and_voice_isolation(tmp_path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction><sound tempo="120"/></direction>
+      <!-- Voice 1: C4 tied using <notations><tied> only -->
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff><notations><tied type="start"/></notations></note>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><staff>1</staff><notations><tied type="stop"/></notations></note>
+      <backup><duration>4</duration></backup>
+      <!-- Voice 2: separate C4 on same staff with tie stop only should NOT swallow Voice 1 -->
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>2</voice><staff>1</staff><notations><tied type="start"/></notations></note>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration><voice>2</voice><staff>1</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    p = tmp_path / "ties.musicxml"
+    p.write_text(xml, encoding="utf-8")
+    score = load_reference_score(p)
+    assert len(score.notes) == 3  # merged v1 C4 (2.0s), v2 C4 (1.0s), v2 E4 (1.0s)
+    c4_durs = sorted(round(n.duration_s, 2) for n in score.notes if n.pitch == 60)
+    assert c4_durs == [1.0, 2.0]
+
+
+def test_musicxml_voice_plus_piano_hands_and_part2_tempo(tmp_path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list>
+    <score-part id="P1"><part-name>Voice</part-name></score-part>
+    <score-part id="P2"><part-name>Piano</part-name></score-part>
+  </part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>3+2+3</beats><beat-type>8</beat-type></time></attributes>
+      <note><pitch><step>G</step><octave>5</octave></pitch><duration>4</duration></note>
+    </measure>
+  </part>
+  <part id="P2">
+    <measure number="1">
+      <attributes><divisions>1</divisions><staves>2</staves></attributes>
+      <direction><sound tempo="80"/></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    p = tmp_path / "voice_piano.musicxml"
+    p.write_text(xml, encoding="utf-8")
+    score = load_reference_score(p)
+    assert score.baseline_bpm == pytest.approx(80.0)
+    assert score.time_signatures[0].numerator == 8
+    assert score.time_signatures[0].denominator == 8
+    hands = {n.pitch: n.hand for n in score.notes}
+    assert hands[60] == "RH"
+    assert hands[48] == "LH"
+
+
+def test_musicxml_double_dotted_metronome_pickup_and_grace(tmp_path: Path) -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="0" implicit="yes">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><beat-unit-dot/><per-minute>60</per-minute></metronome></direction-type></direction>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration></note>
+    </measure>
+    <measure number="1">
+      <note><grace/><pitch><step>D</step><octave>5</octave></pitch></note>
+      <note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    p = tmp_path / "pickup.musicxml"
+    p.write_text(xml, encoding="utf-8")
+    score = load_reference_score(p)
+    assert score.baseline_bpm == pytest.approx(105.0)
+    assert [b[0] for b in score.measure_bounds_s] == [0, 1]
+    assert len(score.notes) == 3  # pickup G4, grace D5, main C5
+    grace = [n for n in score.notes if n.pitch == 74][0]
+    assert grace.measure == 1
+    assert grace.duration_s == pytest.approx(0.05)

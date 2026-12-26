@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import struct
 import wave
 
 import mido
@@ -62,15 +63,79 @@ class TranscribedNote:
     velocity: int
 
 
+def _read_riff_float_wav(path: Path) -> tuple[np.ndarray, int]:
+    """Decode uncompressed IEEE-float (format tag 3 / extensible float) WAV files."""
+    data = path.read_bytes()
+    if len(data) < 12 or data[0:4] != b"RIFF" or data[8:12] != b"WAVE":
+        raise ValueError(f"Invalid WAV RIFF header: {path.name}")
+
+    pos = 12
+    fmt_tag: int | None = None
+    n_channels = 0
+    sample_rate = 0
+    bits_per_sample = 0
+    pcm_bytes = b""
+    sub_tag: int | None = None
+
+    while pos + 8 <= len(data):
+        chunk_id = data[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", data, pos + 4)[0]
+        payload_start = pos + 8
+        payload_end = payload_start + chunk_size
+        if payload_end > len(data):
+            raise ValueError(f"Truncated WAV chunk '{chunk_id.decode('latin-1', 'replace')}' in {path.name}")
+        chunk = data[payload_start:payload_end]
+        if chunk_id == b"fmt " and len(chunk) >= 16:
+            fmt_tag, n_channels, sample_rate, _byte_rate, _block_align, bits_per_sample = struct.unpack_from(
+                "<HHIIHH", chunk, 0
+            )
+            if fmt_tag == 0xFFFE and len(chunk) >= 40:
+                sub_tag = struct.unpack_from("<H", chunk, 24)[0]
+        elif chunk_id == b"data":
+            pcm_bytes = chunk
+        pos = payload_end + (chunk_size & 1)
+
+    effective_tag = sub_tag if (fmt_tag == 0xFFFE and sub_tag is not None) else fmt_tag
+    if effective_tag != 3:
+        raise ValueError(f"Unsupported WAV format tag ({fmt_tag}) in {path.name}")
+    if n_channels < 1 or sample_rate <= 0:
+        raise ValueError(f"Invalid WAV channel/sample-rate metadata in {path.name}")
+    if bits_per_sample == 32:
+        arr = np.frombuffer(pcm_bytes, dtype="<f4").astype(np.float32)
+    elif bits_per_sample == 64:
+        arr = np.frombuffer(pcm_bytes, dtype="<f8").astype(np.float32)
+    else:
+        raise ValueError(f"Unsupported IEEE-float WAV bit depth: {bits_per_sample}")
+
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.float32), sample_rate
+    if n_channels > 1:
+        usable = (arr.size // n_channels) * n_channels
+        arr = arr[:usable].reshape(-1, n_channels).mean(axis=1)
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    arr = arr - float(np.mean(arr))
+    peak = float(np.max(np.abs(arr)))
+    if peak > 1e-8:
+        arr = arr / peak
+    return arr.astype(np.float32, copy=False), sample_rate
+
+
 def read_wav_mono(path: str | Path) -> tuple[np.ndarray, int]:
-    """Read an uncompressed PCM ``.wav`` file into a normalised mono float32 array."""
+    """Read an uncompressed PCM or IEEE-float ``.wav`` file into a normalised mono float32 array."""
     wav_path = Path(path)
-    with wave.open(str(wav_path), "rb") as wf:
-        n_channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        sample_rate = wf.getframerate()
-        n_frames = wf.getnframes()
-        raw = wf.readframes(n_frames)
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            sample_rate = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames)
+    except wave.Error as exc:
+        if "unknown format: 3" in str(exc).lower() or "65534" in str(exc):
+            return _read_riff_float_wav(wav_path)
+        raise ValueError(f"Invalid or unsupported WAV file '{wav_path.name}': {exc}") from exc
+    except (EOFError, struct.error) as exc:
+        raise ValueError(f"Corrupt WAV file '{wav_path.name}': {exc}") from exc
 
     if n_frames == 0:
         return np.zeros(0, dtype=np.float32), sample_rate
@@ -112,8 +177,8 @@ def _pitch_energy_matrix(
     """Compute a ``(n_frames, 88)`` magnitude matrix aligned to MIDI keys 21..108.
 
     Center-pads audio by ``frame_size // 2`` (so frame ``t`` is centred at exact
-    time ``t * hop_size / sample_rate``) and uses a zero-padded FFT for crisp
-    low-register frequency resolution without adjacent-semitone smearing.
+    time ``t * hop_size / sample_rate``) and uses a zero-padded FFT with cents-based
+    pitch windows (capturing Railsback-stretched treble notes without overlap).
     """
     win = cfg.frame_size
     hop = cfg.hop_size
@@ -139,17 +204,51 @@ def _pitch_energy_matrix(
     df = sample_rate / float(n_fft)
     max_bin = spec.shape[1] - 1
 
-    # Sample exact narrow peak (±1 zero-padded bin ≈ ±2.7 Hz) around each MIDI fundamental.
-    energy = np.zeros((n_frames, NUM_KEYS), dtype=np.float32)
+    # Sample cents-based window (±40c around f0) so stretched treble notes like C7+25c
+    # are captured cleanly while adjacent semitones never overlap.
+    raw_energy = np.zeros((n_frames, NUM_KEYS), dtype=np.float32)
+    freq_per_bin = df
     for k in range(NUM_KEYS):
         pitch = PITCH_MIN + k
         f0 = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
-        b = int(round(f0 / df))
-        if b < 1 or b > max_bin:
+        f_lo = f0 * (2.0 ** (-40.0 / 1200.0))
+        f_hi = f0 * (2.0 ** (40.0 / 1200.0))
+        b_center = int(round(f0 / freq_per_bin))
+        if b_center < 1 or b_center > max_bin:
             continue
-        b_lo = max(0, b - 1)
-        b_hi = min(max_bin + 1, b + 2)
-        energy[:, k] = np.max(spec[:, b_lo:b_hi], axis=1)
+        b_lo = max(1, int(np.floor(f_lo / freq_per_bin)))
+        b_hi = min(max_bin, int(np.ceil(f_hi / freq_per_bin)))
+        if b_hi < b_lo:
+            b_lo = b_hi = b_center
+        # When bin spacing exceeds half a semitone (deep bass), keep narrowest bin closest to f0
+        # so adjacent bass keys (e.g. A0 & A#0) do not tie identically on one FFT bin.
+        raw_energy[:, k] = np.max(spec[:, b_lo : b_hi + 1], axis=1)
+
+    # For deep bass notes (< C3, pitch < 48), suppress smeared adjacent bins by using
+    # a narrow interpolated peak around exact f0 + harmonic support (2*f0, 3*f0).
+    energy = raw_energy.copy()
+    raw_global_max = float(np.max(raw_energy)) if raw_energy.size else 0.0
+    for k in range(NUM_KEYS):
+        pitch = PITCH_MIN + k
+        if pitch >= 48:
+            break
+        f0 = 440.0 * (2.0 ** ((pitch - 69) / 12.0))
+        b_exact = f0 / freq_per_bin
+        b0 = int(np.floor(b_exact))
+        frac = b_exact - b0
+        if 1 <= b0 < max_bin:
+            # Linear interpolation directly at exact f0 avoids bin-tie smearing across A0/A#0/B0.
+            e_f0 = spec[:, b0] * (1.0 - frac) + spec[:, b0 + 1] * frac
+        else:
+            e_f0 = raw_energy[:, k]
+
+        e_h2 = raw_energy[:, k + 12] if k + 12 < NUM_KEYS else 0.0
+        e_h3 = raw_energy[:, k + 19] if k + 19 < NUM_KEYS else 0.0
+        # Geometric boost preserves 0 when f0 is absent or just a tiny sidelobe
+        # while lifting genuine harmonic bass notes whose fundamental is weak.
+        f0_gate = e_f0 >= (0.04 * raw_global_max)
+        boosted = np.sqrt(np.maximum(0.0, e_f0 * (e_f0 + 0.5 * e_h2 + 0.3 * e_h3)))
+        energy[:, k] = np.where(f0_gate, boosted, e_f0).astype(np.float32)
 
     hop_s = hop / float(sample_rate)
     return energy, hop_s
@@ -171,14 +270,17 @@ def transcribe_audio_dsp(
     if global_max < 1e-6:
         return []
 
-    # Positive first-order onset flux per key.
+    # Log-compressed onset flux + gentle global floor so pp notes (amp=0.05) survive
+    # ff chords while rejecting faint Hann sidelobes (~0.01).
+    log_scale = 30.0 / global_max
+    log_energy = np.log1p(energy * log_scale)
     flux = np.zeros_like(energy)
-    flux[0] = energy[0]
-    flux[1:] = np.maximum(0.0, energy[1:] - energy[:-1])
+    flux[0] = log_energy[0]
+    flux[1:] = np.maximum(0.0, log_energy[1:] - log_energy[:-1])
 
     flux_max = float(np.max(flux))
-    onset_thresh = max(flux_max * cfg.onset_threshold_ratio, global_max * cfg.min_energy_ratio)
-    min_energy = global_max * cfg.min_energy_ratio
+    onset_thresh = max(flux_max * cfg.onset_threshold_ratio * 0.55, 0.20)
+    min_energy = global_max * min(cfg.min_energy_ratio, 0.025)
     refrac_frames = max(1, int(round(cfg.refractory_s / hop_s)))
 
     # Collect raw onset peaks per key (local maximum in BOTH time flux AND pitch axis
@@ -190,34 +292,41 @@ def transcribe_audio_dsp(
         last_on = -refrac_frames - 1
         for t in range(n_frames):
             val = float(f_col[t])
-            if val < onset_thresh or float(e_col[t]) < min_energy:
+            if val < onset_thresh:
                 continue
             prev_v = float(f_col[t - 1]) if t > 0 else 0.0
             next_v = float(f_col[t + 1]) if t + 1 < n_frames else 0.0
             if not (val >= prev_v and val >= next_v and (t - last_on) >= refrac_frames):
                 continue
 
-            # Look ahead 2 frames for full attack peak energy and require a pitch-axis peak.
+            # Look ahead 2 frames for full attack peak energy and require a strict pitch-axis peak.
             t_end = min(n_frames, t + 3)
             e_peak = float(np.max(e_col[t:t_end]))
+            if e_peak < min_energy:
+                continue
             left_e = float(np.max(energy[t:t_end, k - 1])) if k > 0 else 0.0
             right_e = float(np.max(energy[t:t_end, k + 1])) if k + 1 < NUM_KEYS else 0.0
+            # Require strict superiority over at least one side and never lose to either neighbor
+            # so equal-amplitude FFT ties never emit adjacent duplicate pitches.
             if e_peak < left_e or e_peak < right_e:
+                continue
+            if k > 0 and e_peak == left_e:
+                continue
+            if k + 1 < NUM_KEYS and e_peak == right_e:
                 continue
 
             frame_candidates.setdefault(t, []).append((PITCH_MIN + k, e_peak))
             last_on = t
 
     # Suppress harmonic ghost notes within ±1 frame (octave +12, 12th +19, 2-oct +24, 17th +28).
+    # For octave (+12), use a tighter threshold so genuinely played octave doublings survive.
     harmonic_intervals = (12, 19, 24, 28)
     accepted: list[tuple[int, int, float]] = []  # (frame_t, pitch, peak_energy)
     all_times = sorted(frame_candidates.keys())
 
-    # Build a quick lookup of pitch energy in nearby frames to suppress harmonics cleanly.
     for t in all_times:
         cands = sorted(frame_candidates[t], key=lambda item: item[0])  # low pitch to high
         kept_here: list[tuple[int, float]] = []
-        # Include fundamentals already accepted 1 frame earlier (rolled/windowed attack).
         nearby_fundamentals: dict[int, float] = {
             p: ep for ft, p, ep in accepted if abs(ft - t) <= 1
         }
@@ -227,12 +336,12 @@ def transcribe_audio_dsp(
                 fund_p = pitch - h
                 fund_e = nearby_fundamentals.get(fund_p)
                 if fund_e is None:
-                    # Also check sustained fundamental already sounding strongly at frame t.
                     if PITCH_MIN <= fund_p <= PITCH_MAX:
                         cur_fe = float(energy[t, fund_p - PITCH_MIN])
                         if cur_fe > min_energy * 2.0:
                             fund_e = cur_fe
-                if fund_e is not None and e_peak < fund_e * cfg.harmonic_suppress_ratio:
+                ratio = min(cfg.harmonic_suppress_ratio, 0.54) if h == 12 else cfg.harmonic_suppress_ratio
+                if fund_e is not None and e_peak < fund_e * ratio:
                     suppressed = True
                     break
             if not suppressed:

@@ -130,21 +130,41 @@ def _event_priority(msg: mido.BaseMessage) -> int:
 def _collect_timed_events(
     mid: mido.MidiFile,
 ) -> tuple[list[tuple[int, int, int, mido.BaseMessage]], int]:
-    """Flatten all tracks into ``(abs_tick, track_idx, seq_idx, msg)`` sorted cleanly."""
-    events: list[tuple[int, int, int, mido.BaseMessage]] = []
+    """Flatten all tracks into ``(abs_tick, track_idx, seq_idx, msg)`` sorted cleanly.
+
+    Prior-tick ``note_off`` events sort before same-tick retrigger ``note_on`` events,
+    while a 0-tick ``note_on`` followed immediately by its own ``note_off`` on the same
+    track/tick stays paired in order so it never becomes a dangling note.
+    """
+    events: list[tuple[int, int, int, int, mido.BaseMessage]] = []
     max_tick = 0
     seq = 0
     for track_idx, track in enumerate(mid.tracks):
         abs_tick = 0
+        same_tick_on: dict[tuple[int, int], int] = {}
+        last_tick = -1
         for msg in track:
             abs_tick += msg.time
-            events.append((abs_tick, track_idx, seq, msg))
+            if abs_tick != last_tick:
+                same_tick_on.clear()
+                last_tick = abs_tick
+            prio = _event_priority(msg)
+            if not msg.is_meta:
+                if msg.type == "note_on" and msg.velocity > 0:
+                    key = (msg.channel, msg.note)
+                    same_tick_on[key] = same_tick_on.get(key, 0) + 1
+                elif msg.type == "note_off" or (msg.type == "note_on" and msg.velocity == 0):
+                    key = (msg.channel, msg.note)
+                    if same_tick_on.get(key, 0) > 0:
+                        same_tick_on[key] -= 1
+                        prio = 5  # pair after the same-tick note_on (prio 4)
+            events.append((abs_tick, prio, track_idx, seq, msg))
             seq += 1
         if abs_tick > max_tick:
             max_tick = abs_tick
 
-    events.sort(key=lambda item: (item[0], _event_priority(item[3]), item[2]))
-    return events, max_tick
+    events.sort(key=lambda item: (item[0], item[1], item[3]))
+    return [(t, trk, s, m) for t, _p, trk, s, m in events], max_tick
 
 
 def _apply_sustain_pedal(
@@ -158,6 +178,11 @@ def _apply_sustain_pedal(
         pedals_by_channel[pedal.channel].append(pedal)
     for ch_pedals in pedals_by_channel.values():
         ch_pedals.sort(key=lambda p: p.onset_s)
+
+    note_channels = {rn.channel for rn in raw_notes}
+    fallback_pedals: list[PedalEvent] | None = None
+    if len(note_channels) > 1 and len(pedals_by_channel) == 1:
+        fallback_pedals = next(iter(pedals_by_channel.values()))
 
     # Track the next onset of the same (channel, pitch) so a sustained note's
     # effective ring doesn't bleed past its own retrigger.
@@ -173,7 +198,8 @@ def _apply_sustain_pedal(
     notes: list[NoteEvent] = []
     for idx, rn in enumerate(raw_notes):
         pedal_release_s = rn.key_release_s
-        for pedal in pedals_by_channel.get(rn.channel, ()):
+        ch_pedals = pedals_by_channel.get(rn.channel) or fallback_pedals or ()
+        for pedal in ch_pedals:
             if pedal.onset_s > rn.key_release_s:
                 break
             if pedal.onset_s <= rn.key_release_s < pedal.release_s:
@@ -204,6 +230,10 @@ def parse_midi_file(
     pedal_threshold: int = 64,
 ) -> ParsedMidi:
     """Parse an in-memory ``mido.MidiFile`` into a ``ParsedMidi`` object."""
+    if mid.ticks_per_beat is not None and mid.ticks_per_beat < 0:
+        raise ValueError(
+            f"SMPTE negative ticks_per_beat ({mid.ticks_per_beat}) is not supported."
+        )
     ticks_per_beat = mid.ticks_per_beat or 480
     events, max_tick = _collect_timed_events(mid)
 
@@ -238,7 +268,7 @@ def parse_midi_file(
                 open_map[ch] = (current_time_s, val)
         elif ch in open_map:
             onset_s, max_val = open_map.pop(ch)
-            if current_time_s >= onset_s:
+            if current_time_s > onset_s:
                 out_list.append(
                     PedalEvent(
                         channel=ch,
@@ -256,6 +286,8 @@ def parse_midi_file(
 
         if msg.is_meta:
             if msg.type == "set_tempo":
+                if msg.tempo <= 0:
+                    continue
                 tempo_us = msg.tempo
                 tempo_events.append(
                     TempoEvent(tick=abs_tick, time_s=current_time_s, tempo_us_per_beat=tempo_us)
@@ -333,6 +365,7 @@ def parse_midi_file(
         )
     for open_map, out_list in ((open_soft, soft_pedals), (open_sostenuto, sostenuto_pedals)):
         for ch, (onset_s, max_val) in list(open_map.items()):
+            dangling_pedals += 1
             out_list.append(
                 PedalEvent(
                     channel=ch,
