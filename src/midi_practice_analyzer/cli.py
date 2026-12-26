@@ -9,13 +9,13 @@ import json
 from pathlib import Path
 import sys
 
-from .align import ReferenceScore, load_reference_score, slice_reference_score
+from .align import ReferenceScore, load_reference_score, parse_bar_range, slice_reference_score
 from .audio import transcribe_wav_to_midi
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi, summarize_bar_tempo
 from .parser import parse_midi
 from .record import list_midi_inputs, record_live_take
 from .report import write_html_report
-from .store import PracticeStore, TakeComparison, TakeRecord
+from .store import PracticeStore, TakeComparison, TakeRecord, resolve_db_path
 
 
 def _fmt_opt(value: float | None, fmt: str = ".1f", suffix: str = "") -> str:
@@ -368,13 +368,11 @@ def _run_analysis(
     score: ReferenceScore | None = None
     if args.reference is not None:
         ref_path = Path(args.reference)
-        if not ref_path.exists():
+        if not ref_path.is_file():
             raise FileNotFoundError(f"reference score not found: {ref_path}")
         score = load_reference_score(ref_path)
         if args.bars is not None:
-            parts = args.bars.split("-")
-            start_m = int(parts[0])
-            end_m = int(parts[1]) if len(parts) == 2 else start_m
+            start_m, end_m = parse_bar_range(args.bars)
             score = slice_reference_score(score, start_m, end_m)
 
     cfg = AnalysisConfig(
@@ -396,20 +394,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in ("analyze", "log"):
         midi_path = Path(args.midi_file)
-        if not midi_path.exists():
+        if not midi_path.is_file():
             print(f"error: file not found: {midi_path}", file=sys.stderr)
             return 2
 
         try:
             parsed, report, score = _run_analysis(midi_path, args)
-        except (FileNotFoundError, ValueError, IndexError) as exc:
+        except (FileNotFoundError, ValueError, IndexError, OSError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
         record: TakeRecord | None = None
+        store_db_path: Path | None = None
         if args.command == "log":
-            store = PracticeStore(args.db)
-            record = store.log_take(args.piece, report, note=args.note)
+            with PracticeStore(args.db) as store:
+                record = store.log_take(args.piece, report, note=args.note)
+                store_db_path = store.db_path
 
         if args.html:
             out_path = write_html_report(args.html, parsed, report, score=score)
@@ -422,14 +422,18 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2))
         else:
             if record is not None:
-                print(f"Logged Take #{record.id} (piece={record.piece_id}) -> {PracticeStore(args.db).db_path}")
+                print(f"Logged Take #{record.id} (piece={record.piece_id}) -> {store_db_path}")
                 print()
             print(format_report(report, top_bars=args.top_bars))
         return 0
 
     if args.command == "history":
-        store = PracticeStore(args.db)
-        takes = store.list_takes(piece_id=args.piece, limit=args.limit)
+        db_resolved = resolve_db_path(args.db)
+        if str(db_resolved) != ":memory:" and not db_resolved.exists():
+            takes = []
+        else:
+            with PracticeStore(db_resolved) as store:
+                takes = store.list_takes(piece_id=args.piece, limit=args.limit)
         if args.json:
             print(json.dumps([asdict(t) for t in takes], indent=2))
         else:
@@ -437,12 +441,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "compare":
-        store = PracticeStore(args.db)
-        try:
-            comp = store.compare_takes(args.take_a, args.take_b)
-        except KeyError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+        db_resolved = resolve_db_path(args.db)
+        if str(db_resolved) != ":memory:" and not db_resolved.exists():
+            print(f"error: database not found: {db_resolved}", file=sys.stderr)
             return 2
+        with PracticeStore(db_resolved) as store:
+            try:
+                comp = store.compare_takes(args.take_a, args.take_b)
+            except KeyError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
         if args.json:
             print(json.dumps(comp.to_dict(), indent=2))
         else:
@@ -456,8 +464,11 @@ def main(argv: list[str] | None = None) -> int:
             except RuntimeError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
-            for p in ports:
-                print(p)
+            if args.json:
+                print(json.dumps({"ports": ports}, indent=2))
+            else:
+                for p in ports:
+                    print(p)
             return 0
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -469,28 +480,42 @@ def main(argv: list[str] | None = None) -> int:
                 max_duration_s=args.max_seconds,
                 idle_stop_s=args.idle_stop,
             )
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
-        print(f"Saved {saved} ({n_ev} events, {dur_s:.2f}s)")
+        status_stream = sys.stderr if args.json else sys.stdout
+        print(f"Saved {saved} ({n_ev} events, {dur_s:.2f}s)", file=status_stream)
         if n_ev == 0:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "saved": str(saved),
+                            "event_count": 0,
+                            "duration_s": 0.0,
+                            "report": None,
+                        },
+                        indent=2,
+                    )
+                )
             return 0
 
         try:
             parsed, report, score = _run_analysis(saved, args)
-        except (FileNotFoundError, ValueError, IndexError) as exc:
+        except (FileNotFoundError, ValueError, IndexError, OSError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+        rec_logged: TakeRecord | None = None
         if args.log:
-            store = PracticeStore(args.db)
-            rec = store.log_take(args.piece, report)
-            print(f"Logged Take #{rec.id} (piece={rec.piece_id})")
+            with PracticeStore(args.db) as store:
+                rec_logged = store.log_take(args.piece, report)
+            print(f"Logged Take #{rec_logged.id} (piece={rec_logged.piece_id})", file=status_stream)
 
         if args.html:
             out_path = write_html_report(args.html, parsed, report, score=score)
-            print(f"Wrote HTML report: {out_path}")
+            print(f"Wrote HTML report: {out_path}", file=status_stream)
 
         if args.json:
             print(json.dumps(report.to_dict(), indent=2))
@@ -500,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "transcribe":
         audio_path = Path(args.audio_file)
-        if not audio_path.exists():
+        if not audio_path.is_file():
             print(f"error: audio file not found: {audio_path}", file=sys.stderr)
             return 2
 
@@ -509,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
             saved, notes, backend_used = transcribe_wav_to_midi(
                 audio_path, out_mid, backend=args.backend
             )
-        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
@@ -531,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             parsed, report, score = _run_analysis(saved, args)
-        except (FileNotFoundError, ValueError, IndexError) as exc:
+        except (FileNotFoundError, ValueError, IndexError, OSError, RuntimeError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 

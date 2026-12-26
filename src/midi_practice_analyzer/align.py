@@ -188,6 +188,22 @@ class ReferenceScore:
     measure_quarter_beats: dict[int, float] = field(default_factory=dict)
 
 
+_BAR_RANGE_RE = re.compile(r"^\d+(?:-\d+)?$")
+
+
+def parse_bar_range(raw: str) -> tuple[int, int]:
+    """Parse a 1-based inclusive bar range like ``'4'`` or ``'1-8'``."""
+    text = raw.strip()
+    if not _BAR_RANGE_RE.match(text):
+        raise ValueError(f"Invalid bar range '{raw}' (expected e.g. '1-8' or '4')")
+    parts = text.split("-")
+    start_m = int(parts[0])
+    end_m = int(parts[1]) if len(parts) == 2 else start_m
+    if start_m < 1 or end_m < start_m:
+        raise ValueError(f"Invalid bar range '{raw}' (expected 1 <= start <= end)")
+    return start_m, end_m
+
+
 @dataclass(frozen=True, slots=True)
 class DTWConfig:
     """Parameters controlling Tier 2 constrained DTW alignment."""
@@ -203,6 +219,18 @@ class DTWConfig:
     single_rescue_window_s: float = 0.55
     chord_group_tol_s: float = 0.06
     perf_chord_group_tol_s: float = 0.12
+
+    def __post_init__(self) -> None:
+        if self.frame_s <= 0:
+            raise ValueError("DTWConfig.frame_s must be > 0")
+        if not (0.0 < self.band_ratio <= 1.0):
+            raise ValueError("DTWConfig.band_ratio must be in (0, 1]")
+        if self.min_band_frames < 1:
+            raise ValueError("DTWConfig.min_band_frames must be >= 1")
+        if self.match_window_s <= 0:
+            raise ValueError("DTWConfig.match_window_s must be > 0")
+        if self.wrong_note_window_s <= 0:
+            raise ValueError("DTWConfig.wrong_note_window_s must be > 0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,7 +647,7 @@ def _dtw_sakoe_chiba(
         width = je - js
         local_cost = _frame_cost_row(i, js, je)
         row_ptr = np.zeros(width, dtype=np.uint8)
-        curr_cost[js:je] = inf
+        curr_cost.fill(inf)
 
         for k in range(width):
             j = js + k
@@ -662,7 +690,12 @@ def _dtw_sakoe_chiba(
         if i == 0 and j == 0:
             break
         js, row_ptr = ptrs[i]
-        move = int(row_ptr[j - js])
+        col = j - js
+        if col < 0 or col >= len(row_ptr):
+            raise RuntimeError(
+                f"Sakoe-Chiba backtrack out of band at i={i}, j={j}, js={js}, width={len(row_ptr)}"
+            )
+        move = int(row_ptr[col])
         if move == 0:
             i -= 1
             j -= 1
@@ -706,25 +739,30 @@ def _dtw_subsequence(
     cost[one_silent] = 0.7
 
     inf = np.float32(np.inf)
-    # Keep last 3 columns of accumulated cost for step offsets dj in {1, 2, 3}.
-    dp = np.full((n_ref, n_perf), inf, dtype=np.float32)
-    # Backpointer code: 0=(1,1), 1=(1,2), 2=(2,1), 3=(1,3), 4=(3,1)
+    # Keep a 4-column ring buffer of accumulated cost for step offsets dj in {0, 1, 2, 3}.
+    dp = np.full((n_ref, 4), inf, dtype=np.float32)
+    # Backpointer code: 0=(1,1), 1=(1,2), 2=(2,1), 3=(1,3), 4=(3,1), 5=(0,1)
     ptr = np.zeros((n_ref, n_perf), dtype=np.uint8)
 
     # Free start anywhere along the reference at j = 0, with a tiny tie-break
     # preferring earlier occurrences (e.g. m.1 over an identical written-out repeat at m.33).
     early_bias = np.linspace(0.0, 0.02, n_ref, dtype=np.float32)
     dp[:, 0] = cost[:, 0] + early_bias
+    allow_horiz_fallback = n_perf > 3 * max(0, n_ref - 1) + 1
 
     for j in range(1, n_perf):
         c_col = cost[:, j]
+        col_j = j & 3
+        col_j1 = (j - 1) & 3
+        col_j2 = (j - 2) & 3
+        col_j3 = (j - 3) & 3
+
         # Candidate 0: (i-1, j-1) — weight 1.0
-        best = np.full(n_ref, inf, dtype=np.float32)
         best_code = np.zeros(n_ref, dtype=np.uint8)
 
         cand0 = np.empty(n_ref, dtype=np.float32)
         cand0[0] = inf
-        cand0[1:] = dp[:-1, j - 1] + c_col[1:]
+        cand0[1:] = dp[:-1, col_j1] + c_col[1:]
         best = cand0
 
         # Candidate 2: (i-2, j-1) — faster than ref (up to 2x).
@@ -732,7 +770,7 @@ def _dtw_subsequence(
         # cheaply teleport across a mismatched bar during an expressive pause.
         if n_ref >= 3:
             cand2 = np.full(n_ref, inf, dtype=np.float32)
-            cand2[2:] = dp[:-2, j - 1] + cost[1:-1, j] + c_col[2:] + np.float32(0.01)
+            cand2[2:] = dp[:-2, col_j1] + cost[1:-1, j] + c_col[2:] + np.float32(0.01)
             mask = cand2 < best
             best = np.where(mask, cand2, best)
             best_code = np.where(mask, np.uint8(2), best_code)
@@ -741,7 +779,7 @@ def _dtw_subsequence(
         if n_ref >= 4:
             cand4 = np.full(n_ref, inf, dtype=np.float32)
             cand4[3:] = (
-                dp[:-3, j - 1]
+                dp[:-3, col_j1]
                 + cost[1:-2, j]
                 + cost[2:-1, j]
                 + c_col[3:]
@@ -754,7 +792,7 @@ def _dtw_subsequence(
         # Candidate 1: (i-1, j-2) — slower than ref (down to 0.5x)
         if j >= 2:
             cand1 = np.full(n_ref, inf, dtype=np.float32)
-            cand1[1:] = dp[:-1, j - 2] + cost[1:, j - 1] + c_col[1:] + np.float32(0.01)
+            cand1[1:] = dp[:-1, col_j2] + cost[1:, j - 1] + c_col[1:] + np.float32(0.01)
             mask = cand1 < best
             best = np.where(mask, cand1, best)
             best_code = np.where(mask, np.uint8(1), best_code)
@@ -763,7 +801,7 @@ def _dtw_subsequence(
         if j >= 3:
             cand3 = np.full(n_ref, inf, dtype=np.float32)
             cand3[1:] = (
-                dp[:-1, j - 3]
+                dp[:-1, col_j3]
                 + cost[1:, j - 2]
                 + cost[1:, j - 1]
                 + c_col[1:]
@@ -773,20 +811,30 @@ def _dtw_subsequence(
             best = np.where(mask, cand3, best)
             best_code = np.where(mask, np.uint8(3), best_code)
 
-        dp[:, j] = best
+        # Candidate 5: (i, j-1) high-penalty horizontal fallback when perf exceeds 3x ref length
+        # so ultra-slow short excerpts never collapse dp[:, last] to all-inf.
+        if allow_horiz_fallback:
+            cand5 = dp[:, col_j1] + c_col + np.float32(0.5)
+            mask = cand5 < best
+            best = np.where(mask, cand5, best)
+            best_code = np.where(mask, np.uint8(5), best_code)
+
+        dp[:, col_j] = best
         ptr[:, j] = best_code
 
     # Free end: pick best reference frame at the end of the performance.
-    i = int(np.argmin(dp[:, n_perf - 1]))
+    i = int(np.argmin(dp[:, (n_perf - 1) & 3]))
     j = n_perf - 1
     path: list[tuple[int, int]] = []
-    step_deltas = ((1, 1), (1, 2), (2, 1), (1, 3), (3, 1))
+    step_deltas = ((1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (0, 1))
 
-    while j > 0 and i > 0:
+    while j > 0:
         path.append((i, j))
         di, dj = step_deltas[int(ptr[i, j])]
         ni = max(0, i - di)
         nj = max(0, j - dj)
+        if i == 0 and di > 0:
+            break
         # Fill intermediate steps cleanly so interpolation maps stay dense.
         if dj > 1:
             for k in range(1, dj):

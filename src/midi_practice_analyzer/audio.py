@@ -43,6 +43,16 @@ class TranscribeConfig:
     release_drop_ratio: float = 0.16  # release when energy drops below 16% of peak
     harmonic_suppress_ratio: float = 0.62  # suppress +12/+19/+24 if weaker than this * fundamental
 
+    def __post_init__(self) -> None:
+        if self.frame_size <= 0:
+            raise ValueError("TranscribeConfig.frame_size must be > 0")
+        if self.hop_size <= 0:
+            raise ValueError("TranscribeConfig.hop_size must be > 0")
+        if self.min_note_dur_s <= 0:
+            raise ValueError("TranscribeConfig.min_note_dur_s must be > 0")
+        if self.refractory_s < 0:
+            raise ValueError("TranscribeConfig.refractory_s must be >= 0")
+
 
 @dataclass(frozen=True, slots=True)
 class TranscribedNote:

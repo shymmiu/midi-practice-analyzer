@@ -16,6 +16,31 @@ import mido
 RECORD_TPB = 500  # 1 tick == 1 ms at 120 BPM (500,000 us/beat)
 RECORD_TEMPO_US = 500_000
 
+_NON_SMF_TYPES = frozenset(
+    {
+        "clock",
+        "start",
+        "continue",
+        "stop",
+        "active_sensing",
+        "reset",
+        "sysex",
+        "quarter_frame",
+        "songpos",
+        "song_select",
+        "tune_request",
+    }
+)
+
+
+def _is_smf_recordable(msg: mido.BaseMessage) -> bool:
+    """Return True when a MIDI message can be safely stored inside an SMF track."""
+    return (
+        not msg.is_meta
+        and not getattr(msg, "is_realtime", False)
+        and msg.type not in _NON_SMF_TYPES
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class RecordedEvent:
@@ -49,7 +74,7 @@ def write_recorded_events(
     last_tick = 0
     for ev in ordered:
         msg = ev.message
-        if msg.is_meta:
+        if not _is_smf_recordable(msg):
             continue
         tick = max(last_tick, int(round(max(0.0, ev.time_s) * 1000.0)))
         track.append(msg.copy(time=tick - last_tick))
@@ -133,7 +158,7 @@ def record_live_take(
             while True:
                 now = time.monotonic()
                 for msg in inport.iter_pending():
-                    if msg.type in ("clock", "active_sensing", "sysex"):
+                    if not _is_smf_recordable(msg):
                         continue
                     t_mono = time.monotonic()
                     if start_mono is None:

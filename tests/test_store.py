@@ -116,3 +116,18 @@ def test_record_writer_flushes_dangling_notes_and_pedal(tmp_path: Path) -> None:
     assert len(parsed.pedals) == 1
     assert parsed.notes[0].key_release_s == pytest.approx(0.4, abs=0.005)
     assert parsed.notes[1].key_release_s == pytest.approx(0.4, abs=0.005)
+
+
+def test_store_in_memory_and_limit_zero(fixture_dir: Path) -> None:
+    score = load_reference_score(fixture_dir / "05_reference.mid")
+    rep_a = analyze_midi(parse_midi(fixture_dir / "05_wrong_and_dropped_note.mid"), score=score)
+    rep_b = analyze_midi(parse_midi(fixture_dir / "05_reference.mid"), score=score)
+
+    with PracticeStore(":memory:") as store:
+        rec_a = store.log_take("mem-piece", rep_a, note="first")
+        rec_b = store.log_take("mem-piece", rep_b, note="second")
+        assert store.list_takes(piece_id="mem-piece", limit=0) == []
+        hist = store.list_takes(piece_id="mem-piece")
+        assert [t.id for t in hist] == [rec_b.id, rec_a.id]
+        comp = store.compare_takes(rec_a.id, rec_b.id)
+        assert comp.accuracy_delta_pct == pytest.approx(12.5, abs=0.1)

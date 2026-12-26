@@ -67,6 +67,22 @@ class AnalysisConfig:
     dtw: DTWConfig = field(default_factory=DTWConfig)
     problem_weights: ProblemBarWeights = field(default_factory=ProblemBarWeights)
 
+    def __post_init__(self) -> None:
+        if self.subdivision <= 0:
+            raise ValueError("AnalysisConfig.subdivision must be > 0")
+        if self.bpm_window_iois < 1:
+            raise ValueError("AnalysisConfig.bpm_window_iois must be >= 1")
+        if self.evenness_window_notes < 2:
+            raise ValueError("AnalysisConfig.evenness_window_notes must be >= 2")
+        if self.onset_tolerance_ms <= 0:
+            raise ValueError("AnalysisConfig.onset_tolerance_ms must be > 0")
+        if self.sloppy_chord_ms <= 0:
+            raise ValueError("AnalysisConfig.sloppy_chord_ms must be > 0")
+        if self.wide_roll_ms <= 0:
+            raise ValueError("AnalysisConfig.wide_roll_ms must be > 0")
+        if self.target_bpm is not None and self.target_bpm <= 0:
+            raise ValueError("AnalysisConfig.target_bpm must be > 0")
+
 
 @dataclass(frozen=True, slots=True)
 class TempoDeviationWindow:

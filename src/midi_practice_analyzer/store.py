@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
@@ -18,10 +20,10 @@ DEFAULT_DB_PATH = Path.home() / ".local" / "share" / "midi-practice-analyzer" / 
 def resolve_db_path(db_path: str | Path | None = None) -> Path:
     """Resolve the SQLite database path from arg, env var, or default."""
     if db_path is not None:
-        return Path(db_path)
+        return Path(":memory:") if str(db_path) == ":memory:" else Path(db_path)
     env_val = os.environ.get("MIDI_PRACTICE_DB")
     if env_val:
-        return Path(env_val)
+        return Path(":memory:") if env_val == ":memory:" else Path(env_val)
     return DEFAULT_DB_PATH
 
 
@@ -179,17 +181,52 @@ class PracticeStore:
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         self.db_path = resolve_db_path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._is_memory = str(self.db_path) == ":memory:"
+        self._mem_conn: sqlite3.Connection | None = None
+        if self._is_memory:
+            self._mem_conn = self._open_connection()
+        else:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
 
+    def _connect(self) -> sqlite3.Connection:
+        if self._is_memory:
+            assert self._mem_conn is not None
+            return self._mem_conn
+        return self._open_connection()
+
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            if not self._is_memory:
+                conn.close()
+
+    def close(self) -> None:
+        if self._mem_conn is not None:
+            self._mem_conn.close()
+            self._mem_conn = None
+
+    def __enter__(self) -> PracticeStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.executescript(_SCHEMA_SQL)
 
     def log_take(
@@ -209,7 +246,7 @@ class PracticeStore:
         if summary_dict.get("score_alignment") is not None:
             summary_dict["score_alignment"].pop("aligned_notes", None)
 
-        with self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO takes (
@@ -281,7 +318,7 @@ class PracticeStore:
             return _row_to_take(row)
 
     def get_take(self, take_id: int) -> TakeRecord | None:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT * FROM takes WHERE id = ?", (take_id,)).fetchone()
             return _row_to_take(row) if row is not None else None
 
@@ -291,21 +328,23 @@ class PracticeStore:
         piece_id: str | None = None,
         limit: int = 20,
     ) -> list[TakeRecord]:
-        with self._connect() as conn:
+        if limit <= 0:
+            return []
+        with self._session() as conn:
             if piece_id is not None:
                 rows = conn.execute(
                     "SELECT * FROM takes WHERE piece_id = ? ORDER BY recorded_at DESC, id DESC LIMIT ?",
-                    (piece_id, max(1, limit)),
+                    (piece_id, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT * FROM takes ORDER BY recorded_at DESC, id DESC LIMIT ?",
-                    (max(1, limit),),
+                    (limit,),
                 ).fetchall()
             return [_row_to_take(r) for r in rows]
 
     def get_bar_stats(self, take_id: int) -> list[StoredBarStats]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT * FROM take_bars WHERE take_id = ? ORDER BY measure ASC",
                 (take_id,),

@@ -444,5 +444,38 @@ def test_subsequence_dtw_does_not_teleport_across_bar_during_pause(tmp_path: Pat
     assert alignment.accuracy_pct == pytest.approx(100.0)
 
 
+def test_dtw_sakoe_chiba_narrow_band_scale_lt_1() -> None:
+    import numpy as np
+    from midi_practice_analyzer.align import _dtw_sakoe_chiba
+
+    rng = np.random.default_rng(42)
+    ref = rng.random((40, 12), dtype=np.float32)
+    ref /= np.linalg.norm(ref, axis=1, keepdims=True)
+    perf = rng.random((30, 12), dtype=np.float32)
+    perf /= np.linalg.norm(perf, axis=1, keepdims=True)
+
+    path = _dtw_sakoe_chiba(ref, perf, band_ratio=0.1, min_band_frames=4)
+    assert path[0] == (0, 0)
+    assert path[-1] == (39, 29)
+    assert len(path) >= 40
+
+
+def test_dtw_subsequence_handles_perf_gt_3x_ref() -> None:
+    import numpy as np
+    from midi_practice_analyzer.align import _dtw_subsequence
+
+    ref = np.zeros((2, 12), dtype=np.float32)
+    ref[0, 0] = 1.0
+    ref[1, 4] = 1.0
+    perf = np.zeros((10, 12), dtype=np.float32)
+    perf[:5, 0] = 1.0
+    perf[5:, 4] = 1.0
+
+    path = _dtw_subsequence(ref, perf)
+    assert path[0][1] == 0
+    assert path[-1][1] == 9
+    assert len(path) >= 10
+
+
 
 
