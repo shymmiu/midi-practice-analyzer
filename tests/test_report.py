@@ -158,3 +158,91 @@ def test_score_aligned_tempo_kpi_uses_bar_bpms_over_cluster_ioi(
     assert "Cluster IOI median: 180.0 BPM" in cli_text
 
 
+def test_score_aligned_report_pedal_lane_zoom_sticky_and_bpm_gap(fixture_dir: Path, tmp_path: Path) -> None:
+    from dataclasses import replace
+    import mido
+
+    # Build a score-aligned take with sustain pedal CC 64 and a None bar_bpm gap.
+    mid = mido.MidiFile(ticks_per_beat=500)
+    trk = mido.MidiTrack()
+    trk.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    trk.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    trk.append(mido.Message("control_change", control=64, value=127, time=0))
+    ref = parse_midi(fixture_dir / "05_reference.mid")
+    raw = [(0, mido.Message("control_change", control=64, value=127))]
+    for n in ref.notes:
+        raw.append((int(n.onset_s * 1000), mido.Message("note_on", note=n.pitch, velocity=78)))
+        raw.append((int(n.key_release_s * 1000), mido.Message("note_off", note=n.pitch, velocity=0)))
+    raw.append((int(ref.duration_s * 1000), mido.Message("control_change", control=64, value=0)))
+    raw.sort(key=lambda item: (item[0], 0 if item[1].type == "note_off" else 1))
+    last = 0
+    for tk, msg in raw:
+        trk.append(msg.copy(time=tk - last))
+        last = tk
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    take_path = tmp_path / "pedaled_take.mid"
+    mid.save(str(take_path))
+
+    score = load_reference_score(fixture_dir / "05_reference.mid")
+    parsed = parse_midi(take_path)
+    report = analyze_midi(parsed, score=score)
+    assert report.score_alignment is not None
+    # Blank out bar 2 BPM to ensure BPM path breaks with a second 'M' command.
+    gapped_bars = [
+        replace(b, bar_bpm=None, bpm_delta_pct=None) if b.measure == 2 else b
+        for b in report.score_alignment.bar_stats
+    ]
+    report = replace(report, score_alignment=replace(report.score_alignment, bar_stats=gapped_bars))
+    html = render_html_report(parsed, report, score=score)
+
+    assert "pitch-axis-svg" in html
+    assert "zoom-bar" in html
+    assert "data-jump-measure" in html
+    assert "Sustain CC 64:" in html
+    assert "@media print" in html
+    # Two separate segments in the BPM SVG path (bar 1, gap at bar 2, bars 3-4)
+    assert html.count('d="M') == 1
+    d_attr = html.split('d="M', 1)[1].split('"', 1)[0]
+    assert " M" in d_attr
+
+
+def test_score_aligned_extra_note_uses_non_4_4_beats(tmp_path: Path) -> None:
+    import mido
+    from midi_practice_analyzer.align import AlignedNote
+
+    # 3/4 score: 1 measure = 3 quarter beats
+    mid = mido.MidiFile(ticks_per_beat=500)
+    trk = mido.MidiTrack()
+    trk.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=0))
+    trk.append(mido.MetaMessage("set_tempo", tempo=500_000, time=0))
+    for i, p in enumerate((60, 64, 67)):
+        trk.append(mido.Message("note_on", note=p, velocity=78, time=0 if i == 0 else 100))
+        trk.append(mido.Message("note_off", note=p, velocity=0, time=500 if i == 2 else 400))
+    trk.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(trk)
+    p = tmp_path / "waltz.mid"
+    mid.save(str(p))
+
+    score = load_reference_score(p)
+    parsed = parse_midi(p)
+    report = analyze_midi(parsed, score=score)
+    assert report.score_alignment is not None
+    extra = AlignedNote(
+        status="extra", measure=1, beat=2.5, hand=None, score_pitch=None, perf_pitch=72,
+        score_onset_s=None, perf_onset_s=0.75, perf_velocity=70, timing_offset_ms=None,
+    )
+    from dataclasses import replace
+
+    rep_ex = replace(
+        report,
+        score_alignment=replace(
+            report.score_alignment,
+            aligned_notes=list(report.score_alignment.aligned_notes) + [extra],
+        ),
+    )
+    html = render_html_report(parsed, rep_ex, score=score)
+    # In 3/4, beat 2.5 is (2.5 - 1.0) / 3.0 = 0.5 of the measure (mid-bar: x = 10 + 0.5 * 860 = 440.0)
+    assert 'x="440.0"' in html
+
+

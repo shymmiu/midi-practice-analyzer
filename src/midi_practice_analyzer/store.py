@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 import os
@@ -51,6 +51,11 @@ class TakeRecord:
     extra_count: int | None
     mean_abs_timing_ms: float | None
     note: str | None
+    ioi_filtered_cv: float | None = None
+    tempo_ratio: float | None = None
+    mean_abs_global_drift_ms: float | None = None
+    soft_pedal_coverage_pct: float | None = None
+    is_excerpt: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +71,7 @@ class StoredBarStats:
     velocity_std: float | None
     problem_score: float
     reasons: list[str]
+    mean_global_drift_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,9 +103,24 @@ class TakeComparison:
     bar_diffs: list[BarDiff]
     improved_bars: list[int]
     regressed_bars: list[int]
+    warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+SCHEMA_VERSION = 2
+
+_TAKES_V2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("ioi_filtered_cv", "REAL"),
+    ("tempo_ratio", "REAL"),
+    ("mean_abs_global_drift_ms", "REAL"),
+    ("soft_pedal_coverage_pct", "REAL"),
+    ("is_excerpt", "INTEGER"),
+)
+_TAKE_BARS_V2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("mean_global_drift_ms", "REAL"),
+)
 
 
 _SCHEMA_SQL = """
@@ -149,7 +170,15 @@ CREATE TABLE IF NOT EXISTS take_bars (
 """
 
 
+def _row_opt_float(row: sqlite3.Row, col: str) -> float | None:
+    if col not in row.keys() or row[col] is None:
+        return None
+    return float(row[col])
+
+
 def _row_to_take(row: sqlite3.Row) -> TakeRecord:
+    keys = set(row.keys())
+    is_ex_raw = row["is_excerpt"] if "is_excerpt" in keys else None
     return TakeRecord(
         id=int(row["id"]),
         piece_id=str(row["piece_id"]),
@@ -173,6 +202,11 @@ def _row_to_take(row: sqlite3.Row) -> TakeRecord:
         extra_count=int(row["extra_count"]) if row["extra_count"] is not None else None,
         mean_abs_timing_ms=float(row["mean_abs_timing_ms"]) if row["mean_abs_timing_ms"] is not None else None,
         note=row["note"],
+        ioi_filtered_cv=_row_opt_float(row, "ioi_filtered_cv"),
+        tempo_ratio=_row_opt_float(row, "tempo_ratio"),
+        mean_abs_global_drift_ms=_row_opt_float(row, "mean_abs_global_drift_ms"),
+        soft_pedal_coverage_pct=_row_opt_float(row, "soft_pedal_coverage_pct"),
+        is_excerpt=bool(is_ex_raw) if is_ex_raw is not None else None,
     )
 
 
@@ -228,6 +262,21 @@ class PracticeStore:
     def _init_schema(self) -> None:
         with self._session() as conn:
             conn.executescript(_SCHEMA_SQL)
+            ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if ver < SCHEMA_VERSION:
+                takes_cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(takes)").fetchall()
+                }
+                for col_name, col_type in _TAKES_V2_COLUMNS:
+                    if col_name not in takes_cols:
+                        conn.execute(f"ALTER TABLE takes ADD COLUMN {col_name} {col_type}")
+                bar_cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(take_bars)").fetchall()
+                }
+                for col_name, col_type in _TAKE_BARS_V2_COLUMNS:
+                    if col_name not in bar_cols:
+                        conn.execute(f"ALTER TABLE take_bars ADD COLUMN {col_name} {col_type}")
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def log_take(
         self,
@@ -255,8 +304,10 @@ class PracticeStore:
                     ioi_cv, velocity_std, lh_minus_rh, balance_source,
                     sloppy_chords, pedal_bleeds,
                     accuracy_pct, matched_count, wrong_count, missed_count, extra_count,
-                    mean_abs_timing_ms, note, report_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mean_abs_timing_ms, note, report_json,
+                    ioi_filtered_cv, tempo_ratio, mean_abs_global_drift_ms,
+                    soft_pedal_coverage_pct, is_excerpt
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     piece_id,
@@ -281,6 +332,11 @@ class PracticeStore:
                     sa.mean_abs_timing_ms if sa is not None else None,
                     note,
                     json.dumps(summary_dict),
+                    report.evenness.ioi_filtered_cv,
+                    sa.tempo_ratio if sa is not None else None,
+                    sa.mean_abs_global_drift_ms if sa is not None else None,
+                    report.pedal.soft_pedal_coverage_pct,
+                    int(sa.is_excerpt) if sa is not None else None,
                 ),
             )
             take_id = int(cur.lastrowid)
@@ -291,8 +347,8 @@ class PracticeStore:
                     INSERT INTO take_bars (
                         take_id, measure, matched_count, wrong_count, missed_count, extra_count,
                         bar_bpm, bpm_delta_pct, mean_abs_timing_ms, velocity_std,
-                        problem_score, reasons_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        problem_score, reasons_json, mean_global_drift_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
                         (
@@ -308,6 +364,7 @@ class PracticeStore:
                             b.velocity_std,
                             b.problem_score,
                             json.dumps(b.reasons),
+                            b.mean_global_drift_ms,
                         )
                         for b in sa.bar_stats
                     ],
@@ -362,9 +419,28 @@ class PracticeStore:
                     velocity_std=float(r["velocity_std"]) if r["velocity_std"] is not None else None,
                     problem_score=float(r["problem_score"]),
                     reasons=list(json.loads(r["reasons_json"])),
+                    mean_global_drift_ms=_row_opt_float(r, "mean_global_drift_ms"),
                 )
                 for r in rows
             ]
+
+    def delete_take(self, take_id: int) -> bool:
+        """Delete a take and its associated per-bar rows; returns True if deleted."""
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM takes WHERE id = ?", (take_id,))
+            return cur.rowcount > 0
+
+    def update_note(self, take_id: int, note: str | None) -> bool:
+        """Update the free-form note attached to a logged take."""
+        with self._session() as conn:
+            cur = conn.execute("UPDATE takes SET note = ? WHERE id = ?", (note, take_id))
+            return cur.rowcount > 0
+
+    def list_pieces(self) -> list[str]:
+        """Return sorted distinct piece identifiers stored in the database."""
+        with self._session() as conn:
+            rows = conn.execute("SELECT DISTINCT piece_id FROM takes ORDER BY piece_id ASC").fetchall()
+            return [str(r["piece_id"]) for r in rows]
 
     def compare_takes(self, take_a_id: int, take_b_id: int) -> TakeComparison:
         """Compare take B against baseline take A (positive accuracy delta = improved)."""
@@ -456,6 +532,17 @@ class PracticeStore:
             else None
         )
 
+        warnings: list[str] = []
+        if take_a.piece_id != take_b.piece_id:
+            warnings.append(
+                f"Comparing different piece IDs: '{take_a.piece_id}' vs '{take_b.piece_id}'"
+            )
+        if take_a.reference_path != take_b.reference_path:
+            warnings.append(
+                f"Reference scores differ: '{take_a.reference_path or 'none'}' vs "
+                f"'{take_b.reference_path or 'none'}'"
+            )
+
         return TakeComparison(
             take_a=take_a,
             take_b=take_b,
@@ -469,4 +556,5 @@ class PracticeStore:
             bar_diffs=bar_diffs,
             improved_bars=improved_bars,
             regressed_bars=regressed_bars,
+            warnings=warnings,
         )

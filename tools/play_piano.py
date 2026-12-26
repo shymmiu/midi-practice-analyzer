@@ -17,7 +17,12 @@ import sys
 import time
 from pathlib import Path
 
-DEFAULT_SF2 = Path("/usr/share/soundfonts/FluidR3_GM.sf2")
+DEFAULT_SF2_CANDIDATES = (
+    Path("/usr/share/soundfonts/FluidR3_GM.sf2"),
+    Path("/usr/share/sounds/sf2/FluidR3_GM.sf2"),
+    Path("/usr/share/sounds/sf2/default-GM.sf2"),
+)
+DEFAULT_SF2 = next((p for p in DEFAULT_SF2_CANDIDATES if p.exists()), DEFAULT_SF2_CANDIDATES[0])
 ALSA_CLIENT_ID = "midi-piano-synth"
 GEN_VOLENVRELEASE = 38  # SoundFont 2 volume envelope release time (timecents offset)
 
@@ -40,7 +45,15 @@ def _channel_for_pitch(pitch: int) -> int:
 
 
 def _load_fluidsynth() -> ctypes.CDLL:
-    lib = ctypes.CDLL("libfluidsynth.so.3")
+    try:
+        lib = ctypes.CDLL("libfluidsynth.so.3")
+    except OSError as exc:
+        raise RuntimeError(
+            "libfluidsynth.so.3 not found. Install FluidSynth + FluidR3 SoundFont "
+            "(Fedora: `sudo dnf install fluidsynth fluid-soundfont-gm`; "
+            "Debian/Ubuntu: `sudo apt install libfluidsynth3 fluid-soundfont-gm`; "
+            "Arch: `sudo pacman -S fluidsynth soundfont-fluid`)."
+        ) from exc
     vp = ctypes.c_void_p
     cp = ctypes.c_char_p
     ci = ctypes.c_int
@@ -118,14 +131,17 @@ def _load_fluidsynth() -> ctypes.CDLL:
     return lib
 
 
-def _find_alsa_port(pattern: str) -> str | None:
-    out = subprocess.check_output(["aconnect", "-l"], text=True)
+def _find_alsa_port(pattern: str, *, direction: str = "input") -> str | None:
+    flag = "-i" if direction == "input" else "-o"
+    out = subprocess.check_output(["aconnect", flag], text=True)
     current_client: str | None = None
     regex = re.compile(pattern, re.IGNORECASE)
     for line in out.splitlines():
         m_client = re.match(r"client\s+(\d+):\s+'([^']+)'", line)
         if m_client:
-            current_client = m_client.group(1) if regex.search(m_client.group(2)) else None
+            name = m_client.group(2)
+            is_through = "through" in name.lower() and "through" not in pattern.lower()
+            current_client = m_client.group(1) if (regex.search(name) and not is_through) else None
             continue
         if current_client is not None:
             m_port = re.match(r"\s+(\d+)\s+'([^']+)'", line)
@@ -200,7 +216,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: soundfont not found: {args.sf2}", file=sys.stderr)
         return 2
 
-    lib = _load_fluidsynth()
+    try:
+        lib = _load_fluidsynth()
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     settings = None
     synth = None
     adriver = None
@@ -266,8 +286,8 @@ def main(argv: list[str] | None = None) -> int:
 
         # Give ALSA a moment to register the new port, then connect USB-MIDI input -> synth.
         time.sleep(0.3)
-        src_port = args.port or _find_alsa_port(r"um-one|roland|yamaha|kawai|casio|piano")
-        dst_port = _find_alsa_port(re.escape(ALSA_CLIENT_ID))
+        src_port = args.port or _find_alsa_port(r"um-one|roland|yamaha|kawai|casio|piano", direction="input")
+        dst_port = _find_alsa_port(re.escape(ALSA_CLIENT_ID), direction="output")
 
         if src_port and dst_port:
             res = subprocess.run(["aconnect", src_port, dst_port], capture_output=True, text=True)

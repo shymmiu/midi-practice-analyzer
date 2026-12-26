@@ -54,6 +54,27 @@ JFromPiano (5-pin)                           JToPiano (5-pin)
 - **Ground-referenced loop vs. MIDI 1.0 spec:** The original community schematic ties the DIN-5 reference pin to `DGND` and leaves shield pin 2 unconnected. That ground-referenced current loop works reliably in practice with optocoupled USB-MIDI inputs, though the full MIDI 1.0 electrical specification recommends sourcing `+5V` through a second `220 Ω` resistor on DIN-5 pin 4 (with the inverted TX signal through `220 Ω` on pin 5) and tying shield pin 2 to ground at the transmitter.
 - **Logic family choice:** A CMOS Schmitt-trigger hex inverter such as **`74HC14`** or **`74HCT14`** (pin-compatible with `SN74LS14`) provides stronger rail-to-rail high-level drive and lower quiescent current than bipolar TTL `SN74LS14` if you are building a fresh board.
 
+### DIN-5 Female Socket Pinout (Face View, Looking Into Jack)
+
+Standard DIN-5 MIDI jacks use a **non-sequential** arc numbering (`1 - 4 - 2 - 5 - 3` left-to-right when viewed from the mating face):
+
+```text
+          ___
+       .-'   '-.
+      /  1   3  \
+     |  4     5  |     2 = Shield / GND (bottom center)
+      \    2    /      4 = Current source (+5V via 220 Ω, or ref)
+       '-.   .-'       5 = Current sink (inverted TX via 220 Ω)
+          '''          1, 3 = Unused (NC)
+```
+
+### Pre-Solder Idle-Polarity Check
+
+Before wiring the buffer or plugging in a USB-MIDI interface:
+1. With the piano powered **on** and **no keys pressed**, measure DC voltage between harness pin 4 (`DGND`, black probe) and pin 5 (`+5V`, red probe) — expect a steady **`+4.75 V` to `+5.25 V`**.
+2. Measure DC voltage between pin 4 (`DGND`) and pin 2 (`TX`) at idle — MIDI idle state (mark) should sit steady near **`+5 V`** (logic high) for standard TTL UART, confirming the optocoupler LED orientation and whether a single inversion is needed.
+3. Power **off** and unplug the piano before soldering or inserting the inline Y-bridge.
+
 ---
 
 ## Connecting to `midi-practice-analyzer`

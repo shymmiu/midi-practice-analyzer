@@ -14,9 +14,10 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -92,6 +93,8 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
 
     target_bpm_raw = payload.get("target_bpm")
     target_bpm = float(target_bpm_raw) if target_bpm_raw not in (None, "") else None
+    split_pitch_raw = payload.get("split_pitch")
+    split_pitch = 60 if split_pitch_raw in (None, "") else int(split_pitch_raw)
 
     bars_raw = str(payload.get("bars") or "").strip()
     full_score = bool(payload.get("full_score", False))
@@ -104,7 +107,13 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
         take_path.write_bytes(take_bytes)
 
         transcribed_backend: str | None = None
-        if take_path.suffix.lower() in _AUDIO_EXTS:
+        suffix_l = take_path.suffix.lower()
+        if suffix_l in _AUDIO_EXTS:
+            if suffix_l != ".wav" and importlib.util.find_spec("basic_pitch") is None:
+                raise ValueError(
+                    f"Non-WAV audio format '{suffix_l}' requires basic-pitch "
+                    "(`pip install -e '.[audio]'`)."
+                )
             midi_out = tmp_dir / f"{take_path.stem}.mid"
             audio_backend = str(payload.get("audio_backend") or "auto")
             take_path, _tnotes, transcribed_backend = transcribe_wav_to_midi(
@@ -123,7 +132,7 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
             start_m, end_m = parse_bar_range(bars_raw)
             score = slice_reference_score(score, start_m, end_m)
 
-        cfg = AnalysisConfig(target_bpm=target_bpm, subdivision=subdivision)
+        cfg = AnalysisConfig(target_bpm=target_bpm, subdivision=subdivision, split_pitch=split_pitch)
         parsed = parse_midi(take_path)
         excerpt_mode: bool | str = False if (full_score or bars_raw) else "auto"
         report = analyze_midi(parsed, config=cfg, score=score, excerpt=excerpt_mode)
@@ -131,8 +140,10 @@ def analyze_payload(payload: dict[str, Any], *, db_path: str | Path | None = Non
 
         logged_id: int | None = None
         if log_piece:
+            # Persist logical take_name instead of the ephemeral /tmp/midi_viz_* path.
+            report_to_log = replace(report, path=take_name)
             with PracticeStore(db_path) as store:
-                rec = store.log_take(log_piece, report, note=note)
+                rec = store.log_take(log_piece, report_to_log, note=note)
                 logged_id = rec.id
 
     sa = report.score_alignment

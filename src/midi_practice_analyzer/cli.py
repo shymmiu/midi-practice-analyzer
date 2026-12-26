@@ -9,10 +9,12 @@ import json
 from pathlib import Path
 import sys
 
+from . import __version__
 from .align import ReferenceScore, load_reference_score, parse_bar_range, slice_reference_score
 from .audio import transcribe_wav_to_midi
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi, summarize_bar_tempo
 from .parser import parse_midi
+from .recommend import ReferenceLibrary
 from .record import list_midi_inputs, record_live_take
 from .report import write_html_report
 from .store import PracticeStore, TakeComparison, TakeRecord, resolve_db_path
@@ -193,11 +195,16 @@ def format_history(takes: list[TakeRecord]) -> str:
 def format_comparison(comp: TakeComparison) -> str:
     """Format a take-over-take comparison with per-bar improvements/regressions."""
     a, b = comp.take_a, comp.take_b
+    header_piece = b.piece_id if a.piece_id == b.piece_id else f"{a.piece_id} vs {b.piece_id}"
     lines = [
-        f"Practice Comparison — Take #{a.id} -> Take #{b.id} ({b.piece_id})",
+        f"Practice Comparison — Take #{a.id} -> Take #{b.id} ({header_piece})",
         "=" * 64,
         f"  Take #{a.id}: {Path(a.midi_path).name if a.midi_path else '<take>'} ({a.recorded_at[:19]})",
         f"  Take #{b.id}: {Path(b.midi_path).name if b.midi_path else '<take>'} ({b.recorded_at[:19]})",
+    ]
+    for w in comp.warnings:
+        lines.append(f"  WARNING: {w}")
+    lines += [
         "",
         "Summary Deltas (B vs A)",
         f"  Accuracy:     {_fmt_opt(a.accuracy_pct, '.1f', '%')} -> {_fmt_opt(b.accuracy_pct, '.1f', '%')} "
@@ -216,15 +223,21 @@ def format_comparison(comp: TakeComparison) -> str:
             f"Per-Bar Progress (improved: {len(comp.improved_bars)}, regressed: {len(comp.regressed_bars)})"
         )
         for bd in comp.bar_diffs:
-            if bd.status in ("only_a", "only_b"):
-                continue
             sa = _fmt_opt(bd.score_a, ".1f")
             sb = _fmt_opt(bd.score_b, ".1f")
             sd = _fmt_opt(bd.score_delta, "+.1f")
-            tag = {"improved": "IMPROVED", "regressed": "REGRESSED", "unchanged": "steady"}[bd.status]
+            tag = {
+                "improved": "IMPROVED",
+                "regressed": "REGRESSED",
+                "unchanged": "steady",
+                "only_a": "ONLY A",
+                "only_b": "ONLY B",
+            }[bd.status]
+            ea = "-" if bd.errors_a is None else str(bd.errors_a)
+            eb = "-" if bd.errors_b is None else str(bd.errors_b)
             lines.append(
                 f"  m.{bd.measure:<3d}  score {sa:>5s} -> {sb:>5s} ({sd:>6s})  [{tag:<9s}]  "
-                f"err {bd.errors_a}->{bd.errors_b}"
+                f"err {ea}->{eb}"
             )
 
     return "\n".join(lines)
@@ -299,6 +312,11 @@ def build_parser() -> argparse.ArgumentParser:
         prog="midi-analyze",
         description="CLI-first MIDI piano practice analyzer.",
     )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     analyze_cmd = sub.add_parser("analyze", help="Analyze a recorded .mid take.")
@@ -332,6 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     rec_cmd.add_argument("--max-seconds", type=float, default=None, help="Optional max recording duration.")
     rec_cmd.add_argument("--idle-stop", type=float, default=None, help="Auto-stop after N seconds of silence.")
     rec_cmd.add_argument("--log", action="store_true", help="Also log the recorded take in SQLite.")
+    rec_cmd.add_argument("--note", default=None, help="Optional session note when logging.")
     rec_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
     _add_analysis_flags(rec_cmd)
 
@@ -356,7 +375,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run practice analysis immediately on the transcribed .mid.",
     )
+    tr_cmd.add_argument("--log", action="store_true", help="Also log the transcribed take in SQLite.")
+    tr_cmd.add_argument("--piece", default=None, help="Piece identifier when logging (defaults to file stem).")
+    tr_cmd.add_argument("--note", default=None, help="Optional session note when logging.")
+    tr_cmd.add_argument("--db", default=None, help="Optional path to SQLite practice DB.")
     _add_analysis_flags(tr_cmd)
+
+    reco_cmd = sub.add_parser(
+        "recommend",
+        help="Recommend matching reference scores for a .mid take.",
+    )
+    reco_cmd.add_argument("midi_file", help="Path to the .mid take to match.")
+    reco_cmd.add_argument(
+        "--scores-dir",
+        action="append",
+        required=True,
+        help="Directory to scan recursively for candidate reference scores (repeatable).",
+    )
+    reco_cmd.add_argument("--top-k", type=int, default=3, help="Max recommendations. Default: 3.")
+    reco_cmd.add_argument("--json", action="store_true", help="Output as JSON.")
 
     return parser
 
@@ -366,6 +403,8 @@ def _run_analysis(
     args: argparse.Namespace,
 ) -> tuple[object, AnalysisReport, ReferenceScore | None]:
     score: ReferenceScore | None = None
+    if args.bars is not None and args.reference is None:
+        print("warning: --bars ignored without --reference", file=sys.stderr)
     if args.reference is not None:
         ref_path = Path(args.reference)
         if not ref_path.is_file():
@@ -510,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
         rec_logged: TakeRecord | None = None
         if args.log:
             with PracticeStore(args.db) as store:
-                rec_logged = store.log_take(args.piece, report)
+                rec_logged = store.log_take(args.piece, report, note=args.note)
             print(f"Logged Take #{rec_logged.id} (piece={rec_logged.piece_id})", file=status_stream)
 
         if args.html:
@@ -538,7 +577,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
-        if not args.analyze and not args.html and not args.reference:
+        if not args.analyze and not args.html and not args.reference and not args.log:
             if args.json:
                 print(
                     json.dumps(
@@ -560,25 +599,52 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
+        rec_tr: TakeRecord | None = None
+        if args.log:
+            piece_id = args.piece or audio_path.stem
+            with PracticeStore(args.db) as store:
+                rec_tr = store.log_take(piece_id, report, note=args.note)
+
         if args.html:
             out_path = write_html_report(args.html, parsed, report, score=score)
             print(f"Wrote HTML report: {out_path}", file=sys.stderr if args.json else sys.stdout)
 
         if args.json:
-            print(
-                json.dumps(
-                    {
-                        "output_midi": str(saved),
-                        "backend": backend_used,
-                        "report": report.to_dict(),
-                    },
-                    indent=2,
-                )
-            )
+            payload_tr: dict[str, object] = {
+                "output_midi": str(saved),
+                "backend": backend_used,
+                "report": report.to_dict(),
+            }
+            if rec_tr is not None:
+                payload_tr["take"] = asdict(rec_tr)
+            print(json.dumps(payload_tr, indent=2))
         else:
             print(f"Transcribed {audio_path.name} -> {saved} ({len(notes)} notes, backend={backend_used})")
+            if rec_tr is not None:
+                print(f"Logged Take #{rec_tr.id} (piece={rec_tr.piece_id})")
             print()
             print(format_report(report, top_bars=args.top_bars))
+        return 0
+
+    if args.command == "recommend":
+        midi_path = Path(args.midi_file)
+        if not midi_path.is_file():
+            print(f"error: file not found: {midi_path}", file=sys.stderr)
+            return 2
+        try:
+            parsed = parse_midi(midi_path)
+            lib = ReferenceLibrary([Path(d) for d in args.scores_dir])
+            recs = lib.recommend(parsed, top_k=args.top_k)
+        except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({"recommendations": [asdict(r) for r in recs]}, indent=2))
+        elif not recs:
+            print("No matching reference scores found.")
+        else:
+            for idx, r in enumerate(recs, start=1):
+                print(f"{idx}. {r.name}  ({r.confidence_pct:.1f}% match, {r.measure_count} bars)  {r.path}")
         return 0
 
     return 1

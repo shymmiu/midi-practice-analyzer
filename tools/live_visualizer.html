@@ -1124,7 +1124,7 @@
     const filterCh = channelSelect.value;
     if (filterCh !== 'all' && Number(filterCh) !== channel) return;
 
-    const tMs = performance.now();
+    const tMs = typeof event.timeStamp === 'number' && event.timeStamp > 0 ? event.timeStamp : performance.now();
     if (type === 0x90) {
       const pitch = data[1];
       const vel = data[2] ?? 0;
@@ -1570,6 +1570,7 @@
         take_b64: bytesToBase64(take.bytes),
         subdivision: Number(subdivInput.value) || 1,
         target_bpm: targetBpmInput.value ? Number(targetBpmInput.value) : null,
+        split_pitch: splitPitch,
         bars: barsInput.value.trim(),
         log_piece: logPieceInput.value.trim(),
       };
@@ -1621,9 +1622,6 @@
         `<div class="res-kpis">${kpis.map((k) => `<span>${escapeHtml(k)}</span>`).join('')}</div>` +
         (barsText ? `<div class="res-bars">${escapeHtml(barsText)}</div>` : '') +
         `<div><a class="res-link" href="${escapeHtml(data.report_url)}" target="_blank" rel="noopener">Open Full Visual Report ↗</a></div>`;
-
-      // Automatically open the visual report in a new tab.
-      window.open(data.report_url, '_blank', 'noopener');
     } catch (err) {
       analyzeResult.className = 'analyze-result visible error';
       analyzeResult.textContent = `Analysis failed: ${err.message}. Make sure you launched tools/serve_visualizer.py.`;
@@ -1668,6 +1666,10 @@
           if (ev.data && ev.data.size > 0) micChunks.push(ev.data);
         };
         micRecorder.onstop = async () => {
+          recBtn.disabled = true;
+          recBtn.textContent = 'Encoding WAV…';
+          exportBtn.disabled = true;
+          analyzeBtn.disabled = true;
           try {
             const rawBlob = new Blob(micChunks, { type: micRecorder?.mimeType || 'audio/webm' });
             const arrBuf = await rawBlob.arrayBuffer();
@@ -1686,7 +1688,11 @@
             exportBtn.textContent = 'Export .wav';
             exportBtn.disabled = false;
           } catch (err) {
-            setStatus('error', 'Encode error', `Failed to encode mic recording: ${err.message}`);
+            setStatus('error', 'Encode error', `Failed to encode mic recording: ${escapeHtml(err.message)}`);
+          } finally {
+            recBtn.disabled = false;
+            recBtn.textContent = '● Record';
+            analyzeBtn.disabled = false;
           }
         };
         micRecorder.start(250);

@@ -40,15 +40,19 @@ def _heat_color(score: float, max_score: float) -> tuple[str, str]:
 def _render_score_aligned_piano_roll(
     report: AnalysisReport,
     score: ReferenceScore | None,
-) -> str:
-    """Render an inline SVG piano-roll diff aligned to the reference measure grid."""
+    parsed: ParsedMidi | None = None,
+) -> tuple[str, str]:
+    """Render an inline SVG piano-roll diff + sticky pitch axis aligned to the measure grid.
+
+    Returns ``(pitch_axis_svg, main_roll_svg)``.
+    """
     sa = report.score_alignment
     assert sa is not None
 
     notes = sa.aligned_notes
     bounds = sa.measure_bounds_s
     if not notes or not bounds:
-        return '<p class="empty">No aligned notes available for piano-roll diff.</p>'
+        return "", '<p class="empty">No aligned notes available for piano-roll diff.</p>'
 
     pitches = [
         p
@@ -65,15 +69,18 @@ def _render_score_aligned_piano_roll(
     total_dur = max(0.5, t_end - t_start)
 
     # Size generously per measure so dense 32nd-note passages stay crystal clear.
-    left_pad = 54
+    axis_w = 50
+    left_pad = 10
     right_pad = 24
     top_pad = 28
     row_h = 11 if n_rows <= 36 else 9
     roll_h = n_rows * row_h
+    has_pedal_lane = parsed is not None and bool(parsed.pedals)
+    pedal_lane_h = 22 if has_pedal_lane else 0
     bottom_pad = 22
     plot_w = max(860, len(bounds) * 210)
     svg_w = left_pad + plot_w + right_pad
-    svg_h = top_pad + roll_h + bottom_pad
+    svg_h = top_pad + roll_h + pedal_lane_h + bottom_pad
 
     def x_of(t_s: float) -> float:
         return left_pad + ((t_s - t_start) / total_dur) * plot_w
@@ -81,21 +88,32 @@ def _render_score_aligned_piano_roll(
     def y_of(pitch: int) -> float:
         return top_pad + (p_max - pitch) * row_h
 
-    # Build duration lookup from ReferenceScore if supplied.
+    # Build duration lookups from ReferenceScore and ParsedMidi if supplied.
     ref_dur_lookup: dict[tuple[int, float], float] = {}
     if score is not None:
         for sn in score.notes:
             ref_dur_lookup[(sn.pitch, round(sn.onset_s, 3))] = sn.duration_s
 
+    perf_dur_lookup: dict[tuple[int, float], float] = {}
+    if parsed is not None:
+        for pn in parsed.notes:
+            perf_dur_lookup[(pn.pitch, round(pn.onset_s, 3))] = pn.duration_s
+
     avg_step_s = total_dur / max(1, len(notes))
     default_dur_s = max(0.06, min(0.35, avg_step_s * 0.85))
 
+    axis_parts: list[str] = [
+        f'<svg viewBox="0 0 {axis_w} {svg_h}" width="{axis_w}" height="{svg_h}" '
+        f'class="pitch-axis-svg" xmlns="http://www.w3.org/2000/svg">'
+    ]
     parts: list[str] = [
-        f'<svg viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" '
+        f'<svg id="roll-svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}" '
+        f'data-base-w="{svg_w}" data-plot-w="{plot_w}" data-left-pad="{left_pad}" '
+        f'data-t-start="{t_start:.6f}" data-total-dur="{total_dur:.6f}" '
         f'class="roll-svg" xmlns="http://www.w3.org/2000/svg">'
     ]
 
-    # Pitch row stripes (subtle dark bands for black keys, C-octave lines + labels).
+    # Pitch row stripes (subtle dark bands for black keys, C-octave lines + sticky labels).
     for p in range(p_min, p_max + 1):
         y = y_of(p)
         fill = "#111824" if (p % 12) in _BLACK_PCS else "#151d2b"
@@ -107,23 +125,23 @@ def _render_score_aligned_piano_roll(
                 f'<line x1="{left_pad}" y1="{y + row_h:.1f}" x2="{left_pad + plot_w}" '
                 f'y2="{y + row_h:.1f}" stroke="#2a374c" stroke-width="1"/>'
             )
-            parts.append(
-                f'<text x="{left_pad - 6}" y="{y + row_h - 2:.1f}" text-anchor="end" '
+            axis_parts.append(
+                f'<text x="{axis_w - 6}" y="{y + row_h - 2:.1f}" text-anchor="end" '
                 f'class="axis-lbl">{pitch_name(p)}</text>'
             )
         elif p == p_min or p == p_max:
-            parts.append(
-                f'<text x="{left_pad - 6}" y="{y + row_h - 2:.1f}" text-anchor="end" '
+            axis_parts.append(
+                f'<text x="{axis_w - 6}" y="{y + row_h - 2:.1f}" text-anchor="end" '
                 f'class="axis-lbl">{pitch_name(p)}</text>'
             )
 
-    # Measure gridlines & top bar labels.
+    # Measure gridlines & top bar labels (tagged with data-measure for heatmap jumps).
     for m_num, s0, s1 in bounds:
         x0 = x_of(s0)
         x1 = x_of(s1)
         parts.append(
             f'<line x1="{x0:.1f}" y1="{top_pad}" x2="{x0:.1f}" y2="{top_pad + roll_h}" '
-            f'stroke="#33455e" stroke-width="1.2"/>'
+            f'stroke="#33455e" stroke-width="1.2" data-bar-x="{x0:.1f}" data-measure="{m_num}"/>'
         )
         parts.append(
             f'<text x="{x0 + 5:.1f}" y="{top_pad - 9}" class="bar-lbl">m.{m_num}</text>'
@@ -154,19 +172,35 @@ def _render_score_aligned_piano_roll(
         )
 
     # Layer 2: Played / missed / wrong / extra overlay bars with hover tooltips.
-    # For extra notes without a score_onset_s, map via measure + beat inside bounds.
     bounds_map = {m: (s0, s1) for m, s0, s1 in bounds}
+
+    def _measure_beats(measure: int) -> float:
+        if score is not None:
+            qb = score.measure_quarter_beats.get(measure)
+            if qb is not None and qb > 0:
+                s0, _ = bounds_map.get(measure, (t_start, t_end))
+                active_den = 4
+                for ts in sorted(score.time_signatures, key=lambda t: t.time_s):
+                    if ts.time_s <= s0 + 1e-4:
+                        active_den = ts.denominator
+                return max(1.0, qb * (active_den / 4.0))
+        return 4.0
 
     def _approx_time_for_extra(measure: int, beat: float) -> float:
         s0, s1 = bounds_map.get(measure, (t_start, t_end))
-        frac = max(0.0, min(0.95, (beat - 1.0) / 4.0))
+        beats_in_bar = _measure_beats(measure)
+        frac = max(0.0, min(0.95, (beat - 1.0) / beats_in_bar))
         return s0 + frac * (s1 - s0)
 
     for a in notes:
         if a.status == "matched" and a.score_pitch is not None and a.score_onset_s is not None:
             dur = ref_dur_lookup.get((a.score_pitch, round(a.score_onset_s, 3)), default_dur_s)
+            played_dur = (
+                perf_dur_lookup.get((a.perf_pitch, round(a.perf_onset_s, 3)))
+                if a.perf_pitch is not None and a.perf_onset_s is not None
+                else None
+            )
             off_ms = a.timing_offset_ms or 0.0
-            # Visually nudge early/late notes subtly while keeping bars readable.
             visual_shift_s = max(-0.08, min(0.08, (off_ms / 1000.0) * 0.25))
             x = x_of(a.score_onset_s + visual_shift_s)
             w = max(5.0, ((dur / total_dur) * plot_w) - 1.5)
@@ -183,15 +217,29 @@ def _render_score_aligned_piano_roll(
                 if a.global_drift_ms is not None
                 else ""
             )
+            dur_str = (
+                f" · played {played_dur * 1000:.0f} ms vs ref {dur * 1000:.0f} ms"
+                if played_dur is not None
+                else ""
+            )
             tip = (
                 f"Matched ({tag}) · {pitch_name(a.score_pitch)} · m.{a.measure} b.{a.beat:.2f} · "
-                f"vel {a.perf_velocity} · local offset {off_ms:+.0f} ms{drift_str}"
+                f"vel {a.perf_velocity} · local offset {off_ms:+.0f} ms{drift_str}{dur_str}"
             )
             parts.append(
                 f'<rect x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="2" '
                 f'fill="{fill}" fill-opacity="0.88" stroke="{stroke}" stroke-width="0.8">'
                 f'<title>{escape(tip)}</title></rect>'
             )
+            # Subtle inner played-duration indicator when actual key duration differs noticeably.
+            if played_dur is not None and dur > 0.05:
+                ratio = max(0.15, min(1.5, played_dur / dur))
+                if abs(ratio - 1.0) > 0.2:
+                    pw = max(3.0, min(plot_w - (x - left_pad), w * ratio))
+                    parts.append(
+                        f'<line x1="{x:.1f}" y1="{y + h / 2:.1f}" x2="{x + pw:.1f}" '
+                        f'y2="{y + h / 2:.1f}" stroke="#0b1017" stroke-opacity="0.6" stroke-width="1.6"/>'
+                    )
 
         elif a.status == "wrong" and a.score_pitch is not None and a.perf_pitch is not None and a.score_onset_s is not None:
             dur = ref_dur_lookup.get((a.score_pitch, round(a.score_onset_s, 3)), default_dur_s)
@@ -200,7 +248,6 @@ def _render_score_aligned_piano_roll(
             y_exp = y_of(a.score_pitch) + row_h / 2.0
             y_play = y_of(a.perf_pitch) + 1.2
             h = max(4.0, row_h - 2.4)
-            # Dashed connector from expected score pitch to played wrong pitch.
             parts.append(
                 f'<line x1="{x + w / 2:.1f}" y1="{y_exp:.1f}" x2="{x + w / 2:.1f}" '
                 f'y2="{y_play + h / 2:.1f}" stroke="#f87171" stroke-width="1.3" stroke-dasharray="2,2"/>'
@@ -241,8 +288,54 @@ def _render_score_aligned_piano_roll(
                 f'<title>{escape(tip)}</title></rect>'
             )
 
+    # Layer 3: Score-aligned sustain pedal (CC 64) + bleed lane warped from perf -> score time.
+    if has_pedal_lane and parsed is not None:
+        import numpy as np
+
+        py = top_pad + roll_h + 6
+        axis_parts.append(
+            f'<text x="{axis_w - 6}" y="{py + 11}" text-anchor="end" class="axis-lbl">Pedal</text>'
+        )
+        parts.append(
+            f'<rect x="{left_pad}" y="{py}" width="{plot_w}" height="12" rx="2" fill="#101622"/>'
+        )
+        if sa.warp_path:
+            wp_p = [pt[1] for pt in sa.warp_path]
+            wp_r = [pt[0] for pt in sa.warp_path]
+        else:
+            pairs = sorted(
+                (a.perf_onset_s, a.score_onset_s)
+                for a in notes
+                if a.status == "matched" and a.perf_onset_s is not None and a.score_onset_s is not None
+            )
+            wp_p = [pt[0] for pt in pairs]
+            wp_r = [pt[1] for pt in pairs]
+
+        if len(wp_p) >= 2:
+            p_arr = np.asarray(wp_p, dtype=float)
+            r_arr = np.asarray(wp_r, dtype=float)
+            order = np.argsort(p_arr)
+            p_arr, r_arr = p_arr[order], r_arr[order]
+            bleed_intervals = [(b.pedal_onset_s, b.pedal_release_s) for b in report.pedal.bleed_events]
+            for ped in parsed.pedals:
+                s_on = float(np.interp(ped.onset_s, p_arr, r_arr))
+                s_rel = float(np.interp(ped.release_s, p_arr, r_arr))
+                if s_rel < t_start or s_on > t_end:
+                    continue
+                x = x_of(max(t_start, s_on))
+                x_end = x_of(min(t_end, max(s_on, s_rel)))
+                w = max(3.0, x_end - x)
+                is_bleed = any(abs(ped.onset_s - bo) < 0.05 for bo, _ in bleed_intervals)
+                color = "#f87171" if is_bleed else "#a78bfa"
+                tip = f"Sustain CC 64: {ped.onset_s:.2f}s–{ped.release_s:.2f}s ({ped.duration_s:.2f}s){' · BLEED' if is_bleed else ''}"
+                parts.append(
+                    f'<rect x="{x:.1f}" y="{py + 1}" width="{w:.1f}" height="10" rx="2" fill="{color}" fill-opacity="0.8">'
+                    f'<title>{escape(tip)}</title></rect>'
+                )
+
+    axis_parts.append("</svg>")
     parts.append("</svg>")
-    return "\n".join(parts)
+    return "\n".join(axis_parts), "\n".join(parts)
 
 
 def _render_score_free_piano_roll(parsed: ParsedMidi, report: AnalysisReport) -> str:
@@ -354,7 +447,7 @@ def _render_score_free_piano_roll(parsed: ParsedMidi, report: AnalysisReport) ->
 def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
     """Render an inline SVG BPM-by-bar chart (score-aligned) or local BPM curve."""
     sa = report.score_alignment
-    points: list[tuple[str, float, float | None]] = []  # (label, bpm, delta_pct)
+    points: list[tuple[str, float | None, float | None]] = []  # (label, bpm, delta_pct)
     baseline_bpm = report.tempo.baseline_bpm
 
     bar_tempo = summarize_bar_tempo(report)
@@ -362,9 +455,8 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
         bar_pts = [
             (f"m.{b.measure}", b.bar_bpm, b.bpm_delta_pct)
             for b in sa.bar_stats
-            if b.bar_bpm is not None
         ]
-        if bar_pts:
+        if any(p[1] is not None for p in bar_pts):
             points = bar_pts
             baseline_bpm = bar_tempo.baseline_bpm
 
@@ -388,7 +480,7 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
             delta = ((bpm - baseline_bpm) / baseline_bpm * 100.0) if baseline_bpm > 0 else 0.0
             points.append((f"{t_s:.1f}s", bpm, delta))
 
-    bpms = [p[1] for p in points]
+    bpms = [p[1] for p in points if p[1] is not None]
     y_min = max(10.0, min(min(bpms), baseline_bpm * 0.85) - 4.0)
     y_max = max(max(bpms), baseline_bpm * 1.15) + 4.0
     if y_max - y_min < 8.0:
@@ -444,26 +536,37 @@ def _render_bpm_chart(parsed: ParsedMidi, report: AnalysisReport) -> str:
             f'<text x="{lpad - 8}" y="{yy + 3:.1f}" text-anchor="end" class="axis-lbl">{val:.0f}</text>'
         )
 
-    # Polyline + colored dots.
-    coords = [(x_at(i), y_at(bpm)) for i, (_, bpm, _) in enumerate(points)]
-    poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
-    parts.append(
-        f'<polyline fill="none" stroke="#60a5fa" stroke-width="2.2" stroke-linejoin="round" points="{poly}"/>'
-    )
+    # Segmented SVG path breaks cleanly at None (partial/missing) bars instead of bridging linearly.
+    path_cmds: list[str] = []
+    pen_down = False
+    for i, (_lbl, bpm, _delta) in enumerate(points):
+        if bpm is None:
+            pen_down = False
+            continue
+        x, y = x_at(i), y_at(bpm)
+        path_cmds.append(f"{'L' if pen_down else 'M'}{x:.1f},{y:.1f}")
+        pen_down = True
+    if path_cmds:
+        parts.append(
+            f'<path fill="none" stroke="#60a5fa" stroke-width="2.2" stroke-linejoin="round" d="{" ".join(path_cmds)}"/>'
+        )
 
     label_stride = max(1, len(points) // 14)
-    for i, ((lbl, bpm, delta), (x, y)) in enumerate(zip(points, coords)):
-        d = delta or 0.0
-        dot_color = (
-            "#f87171"
-            if abs(d) >= report.config.rush_threshold_pct * 1.5
-            else ("#fbbf24" if abs(d) >= report.config.rush_threshold_pct else "#34d399")
-        )
-        tip = f"{lbl}: {bpm:.1f} BPM ({d:+.1f}% vs baseline)"
-        parts.append(
-            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.2" fill="{dot_color}" stroke="#0c1016" stroke-width="1.2">'
-            f'<title>{escape(tip)}</title></circle>'
-        )
+    for i, (lbl, bpm, delta) in enumerate(points):
+        x = x_at(i)
+        if bpm is not None:
+            y = y_at(bpm)
+            d = delta or 0.0
+            dot_color = (
+                "#f87171"
+                if abs(d) >= report.config.rush_threshold_pct * 1.5
+                else ("#fbbf24" if abs(d) >= report.config.rush_threshold_pct else "#34d399")
+            )
+            tip = f"{lbl}: {bpm:.1f} BPM ({d:+.1f}% vs baseline)"
+            parts.append(
+                f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4.2" fill="{dot_color}" stroke="#0c1016" stroke-width="1.2">'
+                f'<title>{escape(tip)}</title></circle>'
+            )
         if i % label_stride == 0 or i == len(points) - 1:
             parts.append(
                 f'<text x="{x:.1f}" y="{svg_h - 12}" text-anchor="middle" class="axis-lbl">{escape(lbl)}</text>'
@@ -486,11 +589,12 @@ def _render_bar_heatmap_and_table(bars: list[BarStats]) -> str:
         bpm_str = _fmt_opt(b.bar_bpm, ".0f", " bpm") if b.bar_bpm is not None else "partial"
         tip = f"m.{b.measure}: score {b.problem_score:.2f} — {'; '.join(b.reasons) if b.reasons else 'no issues'}"
         tiles.append(
-            f'<div class="tile" style="background:{bg};border-color:{bd}" title="{escape(tip)}">'
+            f'<button type="button" class="tile" data-jump-measure="{b.measure}" '
+            f'style="background:{bg};border-color:{bd}" title="{escape(tip)}">'
             f'<div class="tile-m">m.{b.measure}</div>'
             f'<div class="tile-s">{b.problem_score:.1f}</div>'
             f'<div class="tile-sub">{escape(sub)} · {escape(bpm_str)}</div>'
-            f'</div>'
+            f'</button>'
         )
 
     rows: list[str] = []
@@ -608,10 +712,15 @@ def render_html_report(
         if report.pedal.soft_pedal_event_count > 0
         else ""
     )
+    sost_txt = (
+        f" · sost {report.pedal.sostenuto_event_count}"
+        if report.pedal.sostenuto_event_count > 0
+        else ""
+    )
     kpis.append((
         "Chords & Pedal",
         f"{report.chords.sloppy_count} sloppy · {len(report.pedal.bleed_events)} bleed",
-        f"{report.chords.chord_count} chords · sustain {report.pedal.pedal_coverage_pct:.0f}%{soft_txt}",
+        f"{report.chords.chord_count} chords · sustain {report.pedal.pedal_coverage_pct:.0f}%{soft_txt}{sost_txt}",
     ))
 
     kpi_html = "".join(
@@ -622,8 +731,22 @@ def render_html_report(
     )
 
     if sa is not None:
-        roll_svg = _render_score_aligned_piano_roll(report, score)
-        legend_html = """
+        axis_svg, roll_svg = _render_score_aligned_piano_roll(report, score, parsed=parsed)
+        roll_container = (
+            f'<div class="roll-shell" id="roll-wrap">'
+            f'<div class="pitch-axis">{axis_svg}</div>'
+            f'<div class="roll-body">{roll_svg}</div>'
+            f'</div>'
+            if axis_svg
+            else f'<div class="scroll-x">{roll_svg}</div>'
+        )
+        pedal_legend = (
+            '<span><i style="background:#a78bfa"></i>Sustain (CC 64)</span>'
+            '<span><i style="background:#f87171"></i>Pedal Bleed</span>'
+            if parsed.pedals
+            else ""
+        )
+        legend_html = f"""
         <div class="legend">
           <span><i style="background:rgba(148,163,184,0.35);border:1px solid #94a3b8"></i>Reference score</span>
           <span><i style="background:#34d399"></i>Matched (on time)</span>
@@ -632,13 +755,23 @@ def render_html_report(
           <span><i style="background:#ef4444"></i>Wrong pitch</span>
           <span><i style="background:rgba(251,113,133,0.25);border:1px dashed #fb7185"></i>Missed</span>
           <span><i style="background:#c084fc"></i>Extra</span>
+          {pedal_legend}
         </div>
         """
+        roll_controls = (
+            '<div class="zoom-bar">'
+            '<button type="button" data-zoom="1" class="active">1×</button>'
+            '<button type="button" data-zoom="0.5">0.5×</button>'
+            '<button type="button" data-zoom="fit">Fit</button>'
+            '</div>'
+        )
         roll_title = "Piano-Roll Diff Overlay (hover any note for details)"
         bpm_title = "Tempo by Bar (BPM)"
         bar_section = _render_bar_heatmap_and_table(sa.bar_stats)
     else:
         roll_svg = _render_score_free_piano_roll(parsed, report)
+        roll_container = f'<div class="scroll-x" id="roll-wrap">{roll_svg}</div>'
+        roll_controls = ""
         legend_html = """
         <div class="legend">
           <span><i style="background:#38bdf8"></i>Left Hand (&lt; split)</span>
@@ -703,6 +836,24 @@ def render_html_report(
   .legend span {{ display: inline-flex; align-items: center; gap: 6px; }}
   .legend i {{ display: inline-block; width: 12px; height: 10px; border-radius: 2px; }}
   .scroll-x {{ overflow-x: auto; padding-bottom: 6px; }}
+  .roll-head {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }}
+  .zoom-bar {{ display: inline-flex; gap: 4px; }}
+  .zoom-bar button {{
+    background: #172131; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }}
+  .zoom-bar button.active {{ background: #26354d; color: var(--text); border-color: #3b5173; }}
+  .roll-shell {{
+    display: flex; align-items: flex-start; overflow-x: auto; padding-bottom: 6px;
+    border-radius: 6px; background: #0f1520;
+  }}
+  .pitch-axis {{
+    position: sticky; left: 0; z-index: 2; flex: 0 0 auto;
+    background: #0f1520; border-right: 1px solid #223044;
+  }}
+  .pitch-axis-svg {{ display: block; }}
+  .roll-body {{ flex: 0 0 auto; }}
   .roll-svg {{ display: block; border-radius: 6px; background: #0f1520; }}
   .chart-svg {{ width: 100%; height: auto; display: block; }}
   .axis-lbl {{ font-size: 10px; fill: #8b9ab0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
@@ -711,7 +862,9 @@ def render_html_report(
   .tile {{
     min-width: 96px; padding: 8px 10px; border-radius: 8px; border: 1px solid;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--text); text-align: left; cursor: pointer;
   }}
+  .tile:hover {{ filter: brightness(1.12); }}
   .tile-m {{ font-size: 11px; color: var(--muted); }}
   .tile-s {{ font-size: 18px; font-weight: 700; }}
   .tile-sub {{ font-size: 11px; color: #cbd5e1; }}
@@ -728,6 +881,12 @@ def render_html_report(
   .obs {{ margin: 0; padding-left: 18px; font-size: 13px; }}
   .obs li {{ margin: 4px 0; }}
   .empty {{ color: var(--muted); font-size: 13px; }}
+  @media print {{
+    body {{ background: #fff; color: #111; padding: 8px; }}
+    .card, .kpi {{ background: #fff; border-color: #cbd5e1; break-inside: avoid; }}
+    .zoom-bar {{ display: none; }}
+    .roll-shell, .scroll-x {{ overflow: visible; }}
+  }}
 </style>
 </head>
 <body>
@@ -740,9 +899,12 @@ def render_html_report(
   <section class="kpis">{kpi_html}</section>
 
   <section class="card">
-    <h2>{escape(roll_title)}</h2>
+    <div class="roll-head">
+      <h2>{escape(roll_title)}</h2>
+      {roll_controls}
+    </div>
     {legend_html}
-    <div class="scroll-x">{roll_svg}</div>
+    {roll_container}
   </section>
 
   <section class="card">
@@ -757,6 +919,39 @@ def render_html_report(
     <ul class="obs">{obs_items}</ul>
   </section>
 </div>
+<script>
+(() => {{
+  const svg = document.getElementById('roll-svg');
+  const wrap = document.getElementById('roll-wrap');
+  if (!svg || !wrap) return;
+  const baseW = Number(svg.dataset.baseW || svg.getAttribute('width') || 0);
+  let scale = 1;
+  document.querySelectorAll('.zoom-bar button').forEach((btn) => {{
+    btn.addEventListener('click', () => {{
+      document.querySelectorAll('.zoom-bar button').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const mode = btn.dataset.zoom;
+      if (mode === 'fit') {{
+        const avail = Math.max(300, wrap.clientWidth - 60);
+        scale = Math.min(1, avail / Math.max(1, baseW));
+      }} else {{
+        scale = Number(mode) || 1;
+      }}
+      svg.style.width = `${{Math.max(200, Math.round(baseW * scale))}}px`;
+      svg.style.height = 'auto';
+    }});
+  }});
+  document.querySelectorAll('[data-jump-measure]').forEach((tile) => {{
+    tile.addEventListener('click', () => {{
+      const m = tile.dataset.jumpMeasure;
+      const line = svg.querySelector(`[data-measure="${{m}}"]`);
+      if (!line) return;
+      const x = Number(line.getAttribute('data-bar-x') || 0) * scale;
+      wrap.scrollTo({{ left: Math.max(0, x - 24), behavior: 'smooth' }});
+    }});
+  }});
+}})();
+</script>
 </body>
 </html>
 """

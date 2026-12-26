@@ -107,3 +107,53 @@ def test_cli_history_missing_db_does_not_create_file(
     assert rc == 0
     assert json.loads(capsys.readouterr().out) == []
     assert not db.exists()
+
+
+def test_cli_version_recommend_and_compare_only_a_b(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from midi_practice_analyzer.cli import format_comparison
+    from midi_practice_analyzer.store import PracticeStore
+    from midi_practice_analyzer.metrics import analyze_midi
+    from midi_practice_analyzer.align import load_reference_score, slice_reference_score
+    from midi_practice_analyzer.parser import parse_midi
+
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--version"])
+    assert exc.value.code == 0
+    assert "0.4.0" in capsys.readouterr().out
+
+    # Create a 2-bar ref and test recommend CLI
+    ref_dir = tmp_path / "scores"
+    ref_dir.mkdir()
+    ref_mid = ref_dir / "piece_a.mid"
+    write_recorded_events(
+        [
+            RecordedEvent(0.0, mido.Message("note_on", note=60, velocity=80)),
+            RecordedEvent(0.4, mido.Message("note_off", note=60, velocity=0)),
+            RecordedEvent(0.5, mido.Message("note_on", note=64, velocity=80)),
+            RecordedEvent(0.9, mido.Message("note_off", note=64, velocity=0)),
+            RecordedEvent(2.0, mido.Message("note_on", note=67, velocity=80)),
+            RecordedEvent(2.4, mido.Message("note_off", note=67, velocity=0)),
+            RecordedEvent(2.5, mido.Message("note_on", note=72, velocity=80)),
+            RecordedEvent(2.9, mido.Message("note_off", note=72, velocity=0)),
+        ],
+        ref_mid,
+    )
+    rc = cli_main(["recommend", str(ref_mid), "--scores-dir", str(ref_dir), "--json"])
+    assert rc == 0
+    recs = json.loads(capsys.readouterr().out)["recommendations"]
+    assert recs[0]["name"] == "piece_a.mid"
+
+    # format_comparison displays ONLY A / ONLY B rows instead of empty table
+    full_sc = load_reference_score(ref_mid)
+    b1_sc = slice_reference_score(full_sc, 1, 1)
+    parsed = parse_midi(ref_mid)
+    with PracticeStore(":memory:") as store:
+        ra = store.log_take("p1", analyze_midi(parsed, score=b1_sc, excerpt=False))
+        rb = store.log_take("p2", analyze_midi(parsed, score=full_sc, excerpt=False))
+        comp = store.compare_takes(ra.id, rb.id)
+    text = format_comparison(comp)
+    assert "WARNING:" in text
+    assert "ONLY B" in text

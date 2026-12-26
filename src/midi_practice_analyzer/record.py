@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import queue
 import re
+import sys
 import time
 
 import mido
@@ -115,7 +117,8 @@ def list_midi_inputs() -> list[str]:
         return list(mido.get_input_names())
     except Exception as exc:
         raise RuntimeError(
-            "Live MIDI capture requires the optional [live] extra (`pip install python-rtmidi`)."
+            f"Unable to list MIDI inputs ({exc}). Live MIDI capture requires the optional "
+            "[live] extra (`pip install python-rtmidi`)."
         ) from exc
 
 
@@ -149,35 +152,43 @@ def record_live_take(
     """
     chosen = select_midi_input(port_name)
     events: list[RecordedEvent] = []
+    inbox: queue.SimpleQueue[tuple[float, mido.BaseMessage]] = queue.SimpleQueue()
+    listen_start = time.monotonic()
     start_mono: float | None = None
     last_event_mono: float | None = None
 
-    print(f"Listening on '{chosen}' — play to start, press Ctrl-C to stop.", flush=True)
-    with mido.open_input(chosen) as inport:
+    def _on_msg(msg: mido.BaseMessage) -> None:
+        if _is_smf_recordable(msg):
+            inbox.put((time.monotonic(), msg))
+
+    print(f"Listening on '{chosen}' — play to start, press Ctrl-C to stop.", file=sys.stderr, flush=True)
+    with mido.open_input(chosen, callback=_on_msg):
         try:
             while True:
                 now = time.monotonic()
-                for msg in inport.iter_pending():
-                    if not _is_smf_recordable(msg):
-                        continue
-                    t_mono = time.monotonic()
+                while True:
+                    try:
+                        t_mono, msg = inbox.get_nowait()
+                    except queue.Empty:
+                        break
                     if start_mono is None:
                         start_mono = t_mono
-                        print("Recording started…", flush=True)
+                        print("Recording started…", file=sys.stderr, flush=True)
                     last_event_mono = t_mono
-                    events.append(RecordedEvent(time_s=t_mono - start_mono, message=msg))
+                    events.append(RecordedEvent(time_s=max(0.0, t_mono - start_mono), message=msg))
 
-                if start_mono is not None:
-                    elapsed = now - start_mono
-                    if max_duration_s is not None and elapsed >= max_duration_s:
+                if max_duration_s is not None:
+                    ref_start = start_mono if start_mono is not None else listen_start
+                    if (now - ref_start) >= max_duration_s:
                         break
-                    if (
-                        idle_stop_s is not None
-                        and last_event_mono is not None
-                        and (now - last_event_mono) >= idle_stop_s
-                    ):
-                        break
-                time.sleep(0.002)
+                if (
+                    start_mono is not None
+                    and idle_stop_s is not None
+                    and last_event_mono is not None
+                    and (now - last_event_mono) >= idle_stop_s
+                ):
+                    break
+                time.sleep(0.005)
         except KeyboardInterrupt:
             pass
 

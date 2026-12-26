@@ -131,3 +131,77 @@ def test_store_in_memory_and_limit_zero(fixture_dir: Path) -> None:
         assert [t.id for t in hist] == [rec_b.id, rec_a.id]
         comp = store.compare_takes(rec_a.id, rec_b.id)
         assert comp.accuracy_delta_pct == pytest.approx(12.5, abs=0.1)
+
+
+def test_store_v0_migration_crud_and_compare_warnings(fixture_dir: Path, tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "legacy_v0.db"
+    # Create an old v0 schema (user_version == 0, missing v2 columns) with 1 row.
+    with sqlite3.connect(str(db)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE takes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                piece_id TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                midi_path TEXT,
+                reference_path TEXT,
+                duration_s REAL NOT NULL,
+                note_count INTEGER NOT NULL,
+                target_bpm REAL,
+                median_bpm REAL NOT NULL,
+                ioi_cv REAL NOT NULL,
+                velocity_std REAL NOT NULL,
+                lh_minus_rh REAL,
+                balance_source TEXT NOT NULL,
+                sloppy_chords INTEGER NOT NULL,
+                pedal_bleeds INTEGER NOT NULL,
+                accuracy_pct REAL,
+                matched_count INTEGER,
+                wrong_count INTEGER,
+                missed_count INTEGER,
+                extra_count INTEGER,
+                mean_abs_timing_ms REAL,
+                note TEXT,
+                report_json TEXT NOT NULL
+            );
+            CREATE TABLE take_bars (
+                take_id INTEGER NOT NULL REFERENCES takes(id) ON DELETE CASCADE,
+                measure INTEGER NOT NULL,
+                matched_count INTEGER NOT NULL,
+                wrong_count INTEGER NOT NULL,
+                missed_count INTEGER NOT NULL,
+                extra_count INTEGER NOT NULL,
+                bar_bpm REAL,
+                bpm_delta_pct REAL,
+                mean_abs_timing_ms REAL,
+                velocity_std REAL,
+                problem_score REAL NOT NULL,
+                reasons_json TEXT NOT NULL,
+                PRIMARY KEY (take_id, measure)
+            );
+            INSERT INTO takes (
+                piece_id, recorded_at, duration_s, note_count, median_bpm, ioi_cv,
+                velocity_std, balance_source, sloppy_chords, pedal_bleeds, report_json
+            ) VALUES ('old-piece', '2026-01-01T00:00:00+00:00', 4.0, 8, 120.0, 0.02, 3.0, 'pitch_split', 0, 0, '{}');
+            """
+        )
+    conn.close()
+
+    score = load_reference_score(fixture_dir / "05_reference.mid")
+    rep = analyze_midi(parse_midi(fixture_dir / "05_reference.mid"), score=score)
+    with PracticeStore(db) as store:
+        assert store.list_pieces() == ["old-piece"]
+        rec2 = store.log_take("new-piece", rep, note="v2 row")
+        assert rec2.ioi_filtered_cv is not None
+        assert store.list_pieces() == ["new-piece", "old-piece"]
+        assert store.update_note(rec2.id, "updated note") is True
+        assert store.get_take(rec2.id).note == "updated note"
+
+        comp = store.compare_takes(1, rec2.id)
+        assert any("different piece IDs" in w for w in comp.warnings)
+        assert any("Reference scores differ" in w for w in comp.warnings)
+
+        assert store.delete_take(1) is True
+        assert store.get_take(1) is None

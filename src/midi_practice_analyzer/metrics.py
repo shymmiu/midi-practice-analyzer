@@ -219,6 +219,7 @@ class ScoreSummary:
     measure_bounds_s: list[tuple[int, float, float]] = field(default_factory=list)
     aligned_notes: list[AlignedNote] = field(default_factory=list)
     mean_abs_global_drift_ms: float = 0.0
+    warp_path: list[tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -869,6 +870,7 @@ def _compute_score_summary(
         measure_bounds_s=list(alignment.measure_bounds_s),
         aligned_notes=list(alignment.aligned_notes),
         mean_abs_global_drift_ms=alignment.mean_abs_global_drift_ms,
+        warp_path=list(alignment.warp_path),
     )
 
 
