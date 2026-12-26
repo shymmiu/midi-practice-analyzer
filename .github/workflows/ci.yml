@@ -28,5 +28,16 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
+      - name: Lint with ruff
+        run: ruff check src tests tools scripts
+
+      - name: Type-check with mypy
+        run: mypy src
+
       - name: Run test suite
         run: pytest -v
+
+      - name: CLI smoke check
+        run: |
+          midi-analyze --help
+          midi-analyze --version

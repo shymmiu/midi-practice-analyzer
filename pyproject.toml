@@ -17,12 +17,11 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
+    "ruff>=0.6.0",
+    "mypy>=1.10.0",
 ]
 live = [
     "python-rtmidi>=1.5.0",
-]
-score = [
-    "music21>=9.1.0",
 ]
 audio = [
     "basic-pitch>=0.3.0",
@@ -36,4 +35,11 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true

@@ -39,20 +39,26 @@ Designed to **measure honestly without policing musicality**: expressive *rubato
 ## Architecture
 
 ```text
-Recorded .mid (+ optional reference .mid, or live USB-MIDI)
+Recorded .mid / .wav (+ optional reference .mid / .musicxml / .mxl, or live USB-MIDI)
         │
         ▼
+  models.py   ──▶ Shared core dataclasses (TempoEvent, TimeSignatureEvent, ScoreNote, ReferenceScore)
+  midi_io.py  ──▶ Deterministic SMF serialization (RecordedEvent, write_recorded_events)
   parser.py   ──▶ NoteEvent (key_release_s + pedal_release_s), PedalEvent, tempo/time-sig map
+  musicxml.py ──▶ Zero-dependency .xml/.musicxml/.mxl loader (ties, voices, grand-staff hands)
+  audio.py    ──▶ Offline WAV/IEEE-float DSP transcriber (+ optional basic-pitch backend)
+  record.py   ──▶ Optional callback-driven USB-MIDI live capture (python-rtmidi)
         │
         ▼
   align.py    ──▶ Tier 1: onset clustering, IOIs, sliding-window BPM
-        │         Tier 2: Sakoe-Chiba / subsequence DTW + anchor-bounded chord rescue
+        │         Tier 2: coarse-to-fine Sakoe-Chiba / subsequence DTW + bisect matching
         ▼
-  metrics.py  ──▶ tempo drift, pause-robust IOI/velocity evenness, hand balance,
+  metrics.py  ──▶ tempo drift, per-hand velocity & pause-robust IOI evenness, hand balance,
         │         chord synchrony, pedal bleed, local bar timing & problem-bar ranking
-        ├──▶ recommend.py (cached coarse-chroma library matcher for auto reference picking)
-        ├──▶ store.py     (SQLite history: log / history / compare)
-        └──▶ report.py    (self-contained HTML/SVG piano-roll diff, BPM curve, bar heatmap)
+        ├──▶ recommend.py (register-aware cached chroma matcher for auto reference picking)
+        ├──▶ store.py     (SQLite v2 history with migrations: log / history / compare)
+        ├──▶ report.py    (self-contained HTML/SVG diff, CC 64 lane, sticky axis, zoom, heatmap)
+        └──▶ cli.py       (midi-analyze CLI: analyze/log/history/compare/record/transcribe/recommend)
 ```
 
 ---
@@ -71,8 +77,14 @@ source .venv/bin/activate
 pip install -e .
 
 # Optional extras
-pip install -e ".[dev]"   # pytest
-pip install -e ".[live]"  # python-rtmidi for `midi-analyze record`
+pip install -e ".[dev]"    # pytest, ruff, mypy
+pip install -e ".[live]"   # python-rtmidi for `midi-analyze record`
+pip install -e ".[audio]"  # basic-pitch for neural audio-to-MIDI & compressed audio formats
+
+# Optional system package for tools/play_piano.py (PipeWire/FluidSynth grand piano monitor):
+#   Fedora:        sudo dnf install fluidsynth fluid-soundfont-gm
+#   Debian/Ubuntu: sudo apt install libfluidsynth3 fluid-soundfont-gm
+#   Arch:          sudo pacman -S fluidsynth soundfont-fluid
 ```
 
 Generate (or regenerate) the deterministic synthetic fixtures:
@@ -152,8 +164,8 @@ python tools/serve_visualizer.py --scores-dir ./scores
 
 In the browser visualizer (`tools/live_visualizer.html` + `tools/serve_visualizer.py`):
 - **USB-MIDI or Microphone (Acoustic):** pick your USB-MIDI controller for real-time scrolling keys & `.mid` recording, or pick **`🎤 Microphone (Acoustic)`** in the **Input** dropdown to record a 16-bit mono `.wav` take directly from your microphone and transcribe it via the acoustic backend (`basic-pitch` when installed, or built-in DSP).
-- **In-browser Analyze… modal:** analyze the take you just recorded (`.mid` or mic `.wav`) or browse for any `.mid`, `.wav`, `.mp3`, `.m4a`, `.flac`, or `.ogg` file against a `.mid` / `.musicxml` / `.mxl` reference score and open the HTML/SVG report in a new tab.
-- **Automatic reference score recommendation:** `tools/serve_visualizer.py` exposes `POST /api/recommend` (scanning `scores/`, `~/Downloads`, `~/Music`, plus any `--scores-dir` folders) so the **Analyze…** modal automatically suggests and ranks the closest matching reference scores for your take. The underlying recommender is also available as a Python library API (`midi_practice_analyzer.recommend`: `ReferenceLibrary`, `discover_reference_scores`, `recommend_references`; it is library/visualizer functionality rather than a standalone CLI subcommand).
+- **In-browser Analyze… modal:** analyze the take you just recorded (`.mid` or mic `.wav`) or browse for any `.mid` or uncompressed `.wav` file (plus `.mp3`, `.m4a`, `.flac`, or `.ogg` when the optional `[audio]` / `basic-pitch` extra is installed) against a `.mid` / `.musicxml` / `.mxl` reference score and open the HTML/SVG report from the generated link.
+- **Automatic reference score recommendation:** `tools/serve_visualizer.py` exposes `POST /api/recommend` (scanning `scores/`, `~/Downloads`, `~/Music`, plus any `--scores-dir` folders) so the **Analyze…** modal automatically suggests and ranks the closest matching reference scores for your take. You can also run it directly from the CLI via `midi-analyze recommend <take.mid> --scores-dir ./scores` (and `midi-analyze --version`).
 
 > **Acoustic silent-system piano without a MIDI OUT port?** See the optional hardware companion note in [docs/hardware-midi-tap.md](docs/hardware-midi-tap.md) for a non-destructive DIN-5 MIDI OUT tap (Yamaha b1 Silent SI) that feeds any standard DIN-5-to-USB MIDI interface.
 

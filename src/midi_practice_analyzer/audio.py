@@ -24,7 +24,7 @@ import wave
 import mido
 import numpy as np
 
-from .record import RecordedEvent, write_recorded_events
+from .midi_io import RecordedEvent, write_recorded_events
 
 PITCH_MIN = 21  # A0
 PITCH_MAX = 108  # C8

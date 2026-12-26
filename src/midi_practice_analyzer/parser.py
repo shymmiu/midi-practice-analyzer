@@ -17,6 +17,8 @@ from pathlib import Path
 
 import mido
 
+from .models import TempoEvent, TimeSignatureEvent
+
 DEFAULT_TEMPO_US_PER_BEAT = 500_000  # 120 BPM
 SUSTAIN_CC = 64
 SOSTENUTO_CC = 66
@@ -59,29 +61,6 @@ class PedalEvent:
     @property
     def duration_s(self) -> float:
         return max(0.0, self.release_s - self.onset_s)
-
-
-@dataclass(frozen=True, slots=True)
-class TempoEvent:
-    """A MIDI set_tempo meta event."""
-
-    tick: int
-    time_s: float
-    tempo_us_per_beat: int
-
-    @property
-    def bpm(self) -> float:
-        return mido.tempo2bpm(self.tempo_us_per_beat)
-
-
-@dataclass(frozen=True, slots=True)
-class TimeSignatureEvent:
-    """A MIDI time_signature meta event."""
-
-    tick: int
-    time_s: float
-    numerator: int
-    denominator: int
 
 
 @dataclass(frozen=True, slots=True)

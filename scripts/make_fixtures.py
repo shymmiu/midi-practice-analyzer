@@ -225,6 +225,69 @@ def make_pedal_bleed(out_dir: Path) -> Path:
     return _write_midi(out_dir / "07_pedal_bleed.mid", events)
 
 
+def make_waltz_3_4(out_dir: Path) -> Path:
+    """2 bars of clean 3/4 waltz accompaniment for non-4/4 meter testing."""
+    events: list[tuple[int, mido.BaseMessage]] = [
+        (0, mido.MetaMessage("set_tempo", tempo=BPM_120_TEMPO)),
+        (0, mido.MetaMessage("time_signature", numerator=3, denominator=4)),
+    ]
+    for bar in range(2):
+        base = bar * 3 * TPB
+        _add_note(events, 48 if bar == 0 else 43, 80, base, 450)
+        _add_chord(events, [60, 64, 67] if bar == 0 else [59, 62, 67], 68, base + TPB, 420)
+        _add_chord(events, [60, 64, 67] if bar == 0 else [59, 62, 67], 68, base + 2 * TPB, 420)
+    return _write_midi(out_dir / "08_waltz_3_4.mid", events)
+
+
+def make_compound_6_8(out_dir: Path) -> Path:
+    """2 bars of clean 6/8 eighth-note figure for compound-meter testing."""
+    events: list[tuple[int, mido.BaseMessage]] = [
+        (0, mido.MetaMessage("set_tempo", tempo=BPM_120_TEMPO)),
+        (0, mido.MetaMessage("time_signature", numerator=6, denominator=8)),
+    ]
+    pitches = [60, 64, 67, 72, 67, 64] * 2
+    step = TPB // 2
+    for idx, p in enumerate(pitches):
+        _add_note(events, p, 74, idx * step, int(step * 0.85))
+    return _write_midi(out_dir / "09_compound_6_8.mid", events)
+
+
+def make_sample_musicxml(out_dir: Path) -> Path:
+    """Minimal 2-bar grand-staff MusicXML fixture."""
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves></attributes>
+      <direction><sound tempo="120"/></direction>
+      <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>C</step><octave>3</octave></pitch><duration>4</duration><staff>2</staff></note>
+    </measure>
+    <measure number="2">
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration><staff>1</staff></note>
+      <backup><duration>4</duration></backup>
+      <note><pitch><step>G</step><octave>2</octave></pitch><duration>4</duration><staff>2</staff></note>
+    </measure>
+  </part>
+</score-partwise>
+"""
+    out = out_dir / "sample_grand_staff.musicxml"
+    out.write_text(xml, encoding="utf-8")
+    return out
+
+
+def generate_extended(out_dir: Path) -> list[Path]:
+    """Generate optional extended meter & MusicXML fixtures into ``out_dir``."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return [
+        make_waltz_3_4(out_dir),
+        make_compound_6_8(out_dir),
+        make_sample_musicxml(out_dir),
+    ]
+
+
 def generate_all(out_dir: Path) -> list[Path]:
     """Generate every synthetic fixture into ``out_dir``."""
     out_dir.mkdir(parents=True, exist_ok=True)

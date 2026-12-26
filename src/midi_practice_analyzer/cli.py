@@ -13,15 +13,12 @@ from . import __version__
 from .align import ReferenceScore, load_reference_score, parse_bar_range, slice_reference_score
 from .audio import transcribe_wav_to_midi
 from .metrics import AnalysisConfig, AnalysisReport, analyze_midi, summarize_bar_tempo
+from .models import fmt_opt as _fmt_opt
 from .parser import parse_midi
 from .recommend import ReferenceLibrary
 from .record import list_midi_inputs, record_live_take
 from .report import write_html_report
 from .store import PracticeStore, TakeComparison, TakeRecord, resolve_db_path
-
-
-def _fmt_opt(value: float | None, fmt: str = ".1f", suffix: str = "") -> str:
-    return "n/a" if value is None else f"{format(value, fmt)}{suffix}"
 
 
 def format_report(report: AnalysisReport, *, top_bars: int = 5) -> str:

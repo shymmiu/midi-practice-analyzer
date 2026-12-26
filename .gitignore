@@ -23,6 +23,7 @@ venv/
 *.html
 !docs/*.html
 !tools/*.html
+reports/
 
 # OS / editor
 .DS_Store

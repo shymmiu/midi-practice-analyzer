@@ -11,24 +11,40 @@ from .align import (
     cluster_onsets,
     compute_iois,
     compute_local_bpm,
+    dtw_subsequence,
+    extract_chroma_frames,
     load_reference_score,
+    parse_bar_range,
+    pitch_name,
+    slice_reference_score,
 )
 from .audio import (
     TranscribeConfig,
     TranscribedNote,
+    read_wav_mono,
     transcribe_audio_dsp,
     transcribe_wav_to_midi,
 )
 from .metrics import (
     AnalysisConfig,
     AnalysisReport,
+    BalanceMetrics,
     BarStats,
     BarTempoSummary,
+    ChordIssue,
+    ChordMetrics,
+    EvennessMetrics,
+    PedalBleedEvent,
+    PedalMetrics,
     ProblemBarWeights,
     ScoreSummary,
+    TempoDeviationWindow,
+    TempoMetrics,
     analyze_midi,
     summarize_bar_tempo,
 )
+from .midi_io import RecordedEvent, write_recorded_events
+from .models import fmt_opt
 from .musicxml import load_musicxml_score
 from .parser import (
     NoteEvent,
@@ -37,6 +53,7 @@ from .parser import (
     TempoEvent,
     TimeSignatureEvent,
     parse_midi,
+    parse_midi_file,
 )
 from .recommend import (
     ReferenceLibrary,
@@ -44,25 +61,40 @@ from .recommend import (
     discover_reference_scores,
     recommend_references,
 )
-from .record import RecordedEvent, write_recorded_events
+from .record import list_midi_inputs, record_live_take, select_midi_input
 from .report import render_html_report, write_html_report
-from .store import BarDiff, PracticeStore, StoredBarStats, TakeComparison, TakeRecord
+from .store import (
+    DEFAULT_DB_PATH,
+    BarDiff,
+    PracticeStore,
+    StoredBarStats,
+    TakeComparison,
+    TakeRecord,
+    resolve_db_path,
+)
 
 __version__ = "0.4.0"
 
 __all__ = [
     "__version__",
+    "DEFAULT_DB_PATH",
     "AlignedNote",
     "AnalysisConfig",
     "AnalysisReport",
+    "BalanceMetrics",
     "BarDiff",
     "BarStats",
     "BarTempoSummary",
+    "ChordIssue",
+    "ChordMetrics",
     "DTWConfig",
+    "EvennessMetrics",
     "NoteEvent",
     "OnsetCluster",
     "ParsedMidi",
+    "PedalBleedEvent",
     "PedalEvent",
+    "PedalMetrics",
     "PracticeStore",
     "ProblemBarWeights",
     "RecordedEvent",
@@ -75,7 +107,9 @@ __all__ = [
     "StoredBarStats",
     "TakeComparison",
     "TakeRecord",
+    "TempoDeviationWindow",
     "TempoEvent",
+    "TempoMetrics",
     "TimeSignatureEvent",
     "TranscribeConfig",
     "TranscribedNote",
@@ -84,14 +118,27 @@ __all__ = [
     "cluster_onsets",
     "compute_iois",
     "compute_local_bpm",
+    "discover_reference_scores",
+    "dtw_subsequence",
+    "extract_chroma_frames",
+    "fmt_opt",
+    "list_midi_inputs",
     "load_musicxml_score",
     "load_reference_score",
+    "parse_bar_range",
     "parse_midi",
+    "parse_midi_file",
+    "pitch_name",
+    "read_wav_mono",
     "recommend_references",
+    "record_live_take",
     "render_html_report",
+    "select_midi_input",
+    "slice_reference_score",
     "summarize_bar_tempo",
     "transcribe_audio_dsp",
     "transcribe_wav_to_midi",
     "write_html_report",
     "write_recorded_events",
+    "resolve_db_path",
 ]

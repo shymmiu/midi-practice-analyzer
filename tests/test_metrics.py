@@ -12,21 +12,13 @@ from midi_practice_analyzer.cli import main as cli_main
 from midi_practice_analyzer.metrics import AnalysisConfig, analyze_midi
 from midi_practice_analyzer.parser import parse_midi
 
-
-def _load_make_fixtures():
-    script_path = Path(__file__).resolve().parent.parent / "scripts" / "make_fixtures.py"
-    spec = importlib.util.spec_from_file_location("make_fixtures", script_path)
-    assert spec and spec.loader
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+from conftest import load_make_fixtures
 
 
 @pytest.fixture(scope="module")
 def fixture_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     out_dir = tmp_path_factory.mktemp("midi_fixtures")
-    mod = _load_make_fixtures()
-    mod.generate_all(out_dir)
+    load_make_fixtures().generate_all(out_dir)
     return out_dir
 
 

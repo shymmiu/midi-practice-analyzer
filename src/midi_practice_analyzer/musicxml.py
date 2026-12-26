@@ -17,8 +17,7 @@ import zipfile
 
 import numpy as np
 
-from .align import ReferenceScore, ScoreNote
-from .parser import TimeSignatureEvent
+from .models import ReferenceScore, ScoreNote, TimeSignatureEvent
 
 _LOG = logging.getLogger(__name__)
 _STEP_TO_PC = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}

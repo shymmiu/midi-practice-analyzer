@@ -11,12 +11,13 @@ import re
 import mido
 import numpy as np
 
+from .models import ReferenceScore, ScoreNote, TimeSignatureEvent, parse_bar_range
 from .parser import (
     DEFAULT_TEMPO_US_PER_BEAT,
     NoteEvent,
     ParsedMidi,
-    TimeSignatureEvent,
     parse_midi,
+    parse_midi_file,
 )
 
 
@@ -158,51 +159,6 @@ _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 def pitch_name(pitch: int) -> str:
     """Format a MIDI pitch number as e.g. ``C4`` or ``F#4``."""
     return f"{_NOTE_NAMES[pitch % 12]}{(pitch // 12) - 1}"
-
-
-@dataclass(frozen=True, slots=True)
-class ScoreNote:
-    """A reference score note mapped to ``(measure, beat)`` and optional hand."""
-
-    index: int
-    pitch: int
-    onset_s: float
-    duration_s: float
-    measure: int
-    beat: float
-    track: int
-    channel: int
-    hand: str | None = None  # "RH", "LH", or None
-
-
-@dataclass(frozen=True, slots=True)
-class ReferenceScore:
-    """Loaded reference score ready for DTW alignment."""
-
-    path: str | None
-    duration_s: float
-    notes: list[ScoreNote]
-    measure_bounds_s: list[tuple[int, float, float]]  # (measure, start_s, end_s)
-    time_signatures: list[TimeSignatureEvent]
-    has_track_hands: bool
-    baseline_bpm: float
-    measure_quarter_beats: dict[int, float] = field(default_factory=dict)
-
-
-_BAR_RANGE_RE = re.compile(r"^\d+(?:-\d+)?$")
-
-
-def parse_bar_range(raw: str) -> tuple[int, int]:
-    """Parse a 1-based inclusive bar range like ``'4'`` or ``'1-8'``."""
-    text = raw.strip()
-    if not _BAR_RANGE_RE.match(text):
-        raise ValueError(f"Invalid bar range '{raw}' (expected e.g. '1-8' or '4')")
-    parts = text.split("-")
-    start_m = int(parts[0])
-    end_m = int(parts[1]) if len(parts) == 2 else start_m
-    if start_m < 1 or end_m < start_m:
-        raise ValueError(f"Invalid bar range '{raw}' (expected 1 <= start <= end)")
-    return start_m, end_m
 
 
 @dataclass(frozen=True, slots=True)
@@ -466,7 +422,7 @@ def load_reference_score(path: str | Path) -> ReferenceScore:
         return load_musicxml_score(score_path)
 
     mid = mido.MidiFile(str(score_path))
-    parsed = parse_midi(score_path)
+    parsed = parse_midi_file(mid, path=str(score_path))
     track_names: dict[int, str] = {}
     for idx, track in enumerate(mid.tracks):
         for msg in track:
@@ -937,6 +893,11 @@ def _dtw_subsequence(
     path.append((i, j))
     path.reverse()
     return path
+
+
+# Public aliases for reuse by recommend.py and external callers.
+extract_chroma_frames = _extract_chroma_frames
+dtw_subsequence = _dtw_subsequence
 
 
 def _build_warp_maps(

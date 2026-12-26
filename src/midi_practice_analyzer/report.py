@@ -16,13 +16,10 @@ from pathlib import Path
 
 from .align import ReferenceScore, cluster_onsets, compute_local_bpm, pitch_name
 from .metrics import AnalysisReport, BarStats, summarize_bar_tempo
+from .models import fmt_opt as _fmt_opt
 from .parser import ParsedMidi
 
 _BLACK_PCS = frozenset({1, 3, 6, 8, 10})
-
-
-def _fmt_opt(val: float | None, fmt: str = ".1f", suffix: str = "") -> str:
-    return "n/a" if val is None else f"{format(val, fmt)}{suffix}"
 
 
 def _heat_color(score: float, max_score: float) -> tuple[str, str]:

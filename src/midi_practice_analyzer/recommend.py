@@ -18,7 +18,7 @@ import numpy as np
 from .align import (
     DTWConfig,
     ReferenceScore,
-    _dtw_subsequence,
+    dtw_subsequence,
     load_reference_score,
 )
 from .parser import ParsedMidi
@@ -109,7 +109,7 @@ def _score_chroma_similarity(
         sim = float(np.dot(perf_open_pc, ref_open_pc))
         return max(0.0, min(1.0, sim))
 
-    path = _dtw_subsequence(ref_feats, p_sub)
+    path = dtw_subsequence(ref_feats, p_sub)
     if not path:
         return 0.0
 

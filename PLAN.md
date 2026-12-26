@@ -1,4 +1,6 @@
-# midi-practice-analyzer — Project Plan (Broad Strokes)
+# midi-practice-analyzer — Project Plan (Historical v0.1 Design Doc)
+
+> **Status:** Historical scaffold preserved for reference. All core phases described here are implemented and superseded by the current `v0.4.0` architecture documented in [README.md](README.md) (including zero-dependency stdlib MusicXML loading in `musicxml.py` instead of `music21`, offline DSP/audio transcription in `audio.py`, live capture in `record.py`, and automatic reference recommendation in `recommend.py`).
 
 ## 1. Goal
 
