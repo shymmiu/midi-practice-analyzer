@@ -217,3 +217,15 @@ def test_musicxml_double_dotted_metronome_pickup_and_grace(tmp_path: Path) -> No
     grace = [n for n in score.notes if n.pitch == 74][0]
     assert grace.measure == 1
     assert grace.duration_s == pytest.approx(0.05)
+
+
+def test_oversized_plain_xml_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import midi_practice_analyzer.musicxml as musicxml_mod
+
+    assert musicxml_mod._MAX_MXL_UNCOMPRESSED_BYTES == 50 * 1024 * 1024
+    xml_path = tmp_path / "oversized.musicxml"
+    xml_path.write_text(SAMPLE_GRAND_STAFF_XML, encoding="utf-8")
+
+    monkeypatch.setattr(musicxml_mod, "_MAX_MXL_UNCOMPRESSED_BYTES", 64)
+    with pytest.raises(ValueError, match="exceeds size limit"):
+        load_reference_score(xml_path)

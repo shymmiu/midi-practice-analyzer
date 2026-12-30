@@ -65,7 +65,7 @@ def _http_req(url: str, *, method: str = "GET", data: bytes | None = None, heade
         return exc.code, exc.read()
 
 
-def test_get_allowlist_and_query_strings(server_url) -> None:
+def test_get_allowlist_and_query_strings(server_url, tmp_path: Path) -> None:
     base, _mod = server_url
     status, body = _http_req(f"{base}/")
     assert status == 200
@@ -78,6 +78,33 @@ def test_get_allowlist_and_query_strings(server_url) -> None:
     for blocked in ("/serve_visualizer.py", "/play_piano.py"):
         status, _ = _http_req(f"{base}{blocked}")
         assert status == 404
+
+    # Create a cached report and verify GET serves it for localhost,
+    # while spoofed Host and foreign Origin headers are rejected with 403.
+    b64 = _sample_mid_b64(tmp_path)
+    payload = json.dumps({"take_b64": b64}).encode("utf-8")
+    status, body = _http_req(
+        f"{base}/api/analyze",
+        method="POST",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    report_url = json.loads(body.decode("utf-8"))["report_url"]
+
+    status, html = _http_req(f"{base}{report_url}")
+    assert status == 200
+    assert b"<svg" in html
+
+    for path in ("/", "/api/health", report_url):
+        status, _ = _http_req(f"{base}{path}", headers={"Origin": "https://evil.example"})
+        assert status == 403
+
+        req = urllib.request.Request(f"{base}{path}", method="GET")
+        req.add_unredirected_header("Host", "evil.example:8765")
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 403
 
 
 def test_post_security_and_validation(server_url, tmp_path: Path) -> None:

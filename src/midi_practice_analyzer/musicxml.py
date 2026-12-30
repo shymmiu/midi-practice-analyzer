@@ -82,6 +82,11 @@ def _read_xml_root(path: Path) -> ET.Element:
                     raise ValueError(f"No MusicXML document found inside archive: {path}")
                 rootfile = candidates[0]
             return ET.fromstring(_read_zip_member_capped(zf, rootfile))
+    file_size = path.stat().st_size
+    if file_size > _MAX_MXL_UNCOMPRESSED_BYTES:
+        raise ValueError(
+            f"MusicXML file '{path.name}' exceeds size limit ({file_size} bytes)"
+        )
     return ET.parse(path).getroot()
 
 

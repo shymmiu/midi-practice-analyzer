@@ -281,6 +281,9 @@ class VisualizerHandler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self) -> None:  # noqa: N802
+        if not self._is_same_local_origin():
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin or untrusted Host request blocked"})
+            return
         route = urlsplit(self.path).path
         if route in ("/", "/live_visualizer.html"):
             viz_path = TOOLS_DIR / "live_visualizer.html"
